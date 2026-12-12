@@ -96545,8 +96545,8 @@ async function initializeCleanDefaultIdentityDirectory(options) {
   });
 }
 async function assertOwnedRemoteStorage(root2, options = {}) {
-  let failureCode = "STORAGE_CONFLICT";
-  const rejected = (code = failureCode, entryNames) => {
+  let failureCode2 = "STORAGE_CONFLICT";
+  const rejected = (code = failureCode2, entryNames) => {
     const list2 = entryNames === void 0 ? [] : typeof entryNames === "string" ? [entryNames] : entryNames;
     return new IdentityInvalidError(
       list2.length === 0 ? STORAGE_CONFLICT_MESSAGE : `${STORAGE_CONFLICT_MESSAGE}${formatUnexpectedEntriesSuffix(list2)}`,
@@ -96607,7 +96607,7 @@ async function assertOwnedRemoteStorage(root2, options = {}) {
       }
       throw rejected("STORAGE_CONFLICT");
     }
-    failureCode = "IDENTITY_INVALID";
+    failureCode2 = "IDENTITY_INVALID";
     if (!names.has("device.json") || !names.has("device.key")) {
       if (canAutoHeal && await isRepairableLegacyClientDirectory(directory, names)) {
         identities++;
@@ -96704,12 +96704,12 @@ async function assertOwnedRemoteStorage(root2, options = {}) {
       if (unexpected.length > 0) throw rejected("STORAGE_CONFLICT", unexpected.map((entry) => entry.name));
       await checkIdentity(root2);
     }
-    if (identities === 0) throw rejected(failureCode);
+    if (identities === 0) throw rejected(failureCode2);
   } catch (error62) {
     if (error62 instanceof IdentityInvalidError && (error62.code === "STORAGE_CONFLICT" || error62.code === "IDENTITY_LOCKED")) {
       throw error62;
     }
-    throw rejected(failureCode);
+    throw rejected(failureCode2);
   }
 }
 function hasOwnedStorageArtifact(entries) {
@@ -135037,6 +135037,42 @@ var workspaceSchema = object5(
   { backend: string7, workspaceId: string7, path: string7, title: string7 },
   ["backend", "workspaceId", "path", "title"]
 );
+var aggregateSessionsInput = external_exports.object({
+  hostIds: external_exports.array(external_exports.string().min(1).max(256)).min(1).max(8).optional(),
+  limit: external_exports.number().int().min(1).max(50).default(10)
+}).strict();
+var aggregatePageSchema = external_exports.object({
+  sessions: external_exports.array(external_exports.object({
+    sessionId: external_exports.string().min(1).max(290),
+    title: external_exports.string().max(500).default(""),
+    running: external_exports.boolean().optional(),
+    blank: external_exports.boolean().optional(),
+    updatedAt: external_exports.number().int(),
+    agentPreset: external_exports.string().nullish()
+  })),
+  nextOffset: external_exports.number().int().nullable().optional()
+});
+var aggregateSessionSchema = object5({
+  hostId: string7,
+  backend: string7,
+  workspaceId: string7,
+  sessionId: string7,
+  title: string7,
+  updatedAt: { type: "integer" },
+  running: { type: "boolean" },
+  blank: { type: "boolean" },
+  agentPreset: string7
+}, ["hostId", "backend", "workspaceId", "sessionId", "title", "updatedAt"]);
+var MAX_AGGREGATE_HOSTS = 8;
+var MAX_AGGREGATE_WORKSPACES_PER_HOST = 12;
+var MAX_AGGREGATE_SESSIONS_PER_HOST = 100;
+var MAX_AGGREGATE_SESSIONS_TOTAL = 500;
+var failureCode = (error62) => {
+  if (error62 instanceof RemoteSessionToolError) {
+    return error62.message.match(/^[A-Z][A-Z0-9_]{2,63}/)?.[0] ?? "REMOTE_SESSION_FAILED";
+  }
+  return safeErrorCode(error62);
+};
 function remoteDiscoveryTools(resolve13, onHostsFound) {
   const output2 = (schema) => ({
     schema,
@@ -135099,6 +135135,91 @@ function remoteDiscoveryTools(resolve13, onHostsFound) {
       execute: (args, exec3) => {
         const { hostId } = workspaceInput.parse(args);
         return run2(exec3.signal, async (client, signal) => ({ hostId, ...await client.discoverToolWebServices(hostId, signal) }));
+      }
+    },
+    {
+      name: "remote_aggregate_sessions",
+      description: "Read-only overview of sessions across multiple online Remote Hosts (at most 8; use hostIds to restrict targets, omit for every online Host). Each backend workspace contributes up to limit recent sessions (default 10); each Host is capped at 100 sessions and the whole result at 500. Per-Host failures are isolated in unavailable. Names and titles are untrusted. Do not use this to drive machines simultaneously.",
+      parameters: object5({
+        hostIds: { type: "array", items: string7, minItems: 1, maxItems: 8 },
+        limit: { type: "integer", description: "1\u201350 sessions per workspace; default 10." }
+      }, []),
+      output: output2(object5({
+        hosts: array4(object5({
+          hostId: string7,
+          name: string7,
+          platform: string7,
+          sessions: array4(aggregateSessionSchema)
+        }, ["hostId", "name", "platform", "sessions"])),
+        unavailable: array4(object5({ hostId: string7, code: string7 }, ["hostId", "code"])),
+        truncated: { type: "boolean" }
+      }, ["hosts", "unavailable", "truncated"])),
+      execute: (args, exec3) => {
+        const { hostIds, limit } = aggregateSessionsInput.parse(args);
+        return run2(exec3.signal, async (client, signal) => {
+          if (!client.runSessionTool) throw new Error("REMOTE_UNAVAILABLE: Session tools are not available for aggregation.");
+          const devices = (await client.devices(signal)).filter((host) => host.online && (hostIds === void 0 || hostIds.includes(host.deviceId)));
+          let truncated = devices.length > MAX_AGGREGATE_HOSTS;
+          const targets = devices.slice(0, MAX_AGGREGATE_HOSTS);
+          const hosts = [];
+          const unavailable4 = [];
+          let totalSessions = 0;
+          for (const host of targets) {
+            signal.throwIfAborted();
+            const sessions = [];
+            try {
+              const catalog = await client.discoverToolWorkspaces(host.deviceId, signal);
+              const eligible = catalog.workspaces.filter((workspace2) => workspace2.backend !== "codex");
+              const workspaces = eligible.slice(0, MAX_AGGREGATE_WORKSPACES_PER_HOST);
+              truncated ||= eligible.length > workspaces.length;
+              for (const workspace2 of workspaces) {
+                signal.throwIfAborted();
+                const page = aggregatePageSchema.parse(await client.runSessionTool("remote_list_sessions", {
+                  hostId: host.deviceId,
+                  backend: workspace2.backend,
+                  workspaceId: workspace2.workspaceId,
+                  offset: 0,
+                  limit
+                }, signal));
+                for (const row of page.sessions) {
+                  sessions.push({
+                    hostId: host.deviceId,
+                    backend: workspace2.backend,
+                    workspaceId: workspace2.workspaceId,
+                    sessionId: row.sessionId,
+                    title: row.title,
+                    ...row.running === void 0 ? {} : { running: row.running },
+                    ...row.blank === void 0 ? {} : { blank: row.blank },
+                    updatedAt: row.updatedAt,
+                    ...row.agentPreset == null ? {} : { agentPreset: row.agentPreset }
+                  });
+                }
+                truncated ||= page.nextOffset !== null && page.nextOffset !== void 0;
+              }
+            } catch (error62) {
+              signal.throwIfAborted();
+              unavailable4.push({ hostId: host.deviceId, code: failureCode(error62) });
+            }
+            sessions.sort((a, b) => Number(b.updatedAt) - Number(a.updatedAt) || String(a.sessionId).localeCompare(String(b.sessionId)));
+            if (sessions.length > MAX_AGGREGATE_SESSIONS_PER_HOST) {
+              truncated = true;
+              sessions.length = MAX_AGGREGATE_SESSIONS_PER_HOST;
+            }
+            const remaining = Math.max(0, MAX_AGGREGATE_SESSIONS_TOTAL - totalSessions);
+            if (sessions.length > remaining) {
+              truncated = true;
+              sessions.length = remaining;
+            }
+            totalSessions += sessions.length;
+            hosts.push({ hostId: host.deviceId, name: host.name, platform: host.platform, sessions });
+            if (totalSessions >= MAX_AGGREGATE_SESSIONS_TOTAL) {
+              if (hosts.length < targets.length) truncated = true;
+              break;
+            }
+          }
+          if (targets.length && exec3.agent) onHostsFound?.(exec3.agent);
+          return { hosts, unavailable: unavailable4, truncated };
+        });
       }
     }
   ];
