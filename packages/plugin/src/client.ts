@@ -468,6 +468,8 @@ window.__ModuleLoader__.load({
             || !workspaceSnapshot.items.some(workspace => workspace.workspaceId === pending.workspaceId)) return
           const sessionSnapshot = ctx.sessions.list.getSnapshot()
           const isVirtualBackend = pending.backend === 'codex' || pending.backend === 'cursor' || pending.backend === 'antigravity' || pending.backend === 'pi' || pending.backend === 'opencode' || pending.backend === 'claude' || pending.backend === 'hermes' || pending.backend === 'kimi'
+          // Virtual backends learn their session list from the selected
+          // workspace; wait until it is ready before choosing a session.
           if (isVirtualBackend && pending.sessionId !== undefined
             && sessionSnapshot.phase !== 'ready') return
 
@@ -482,13 +484,18 @@ window.__ModuleLoader__.load({
           const connectWorkspace = (workspaceId: string): Promise<string> => navigation !== undefined
             ? navigation.connectWorkspace(workspaceId)
             : ctx.workspaces.connectWorkspace(workspaceId)
-          const open = isVirtualBackend && pending.sessionId !== undefined
-            ? sessionSnapshot.ids.includes(pending.sessionId)
-              ? Promise.resolve(pending.sessionId)
+          const requestedSession = pending.sessionId
+          const open = isVirtualBackend && requestedSession !== undefined
+            ? sessionSnapshot.ids.includes(requestedSession)
+              ? Promise.resolve(requestedSession)
               : connectWorkspace(pending.workspaceId)
             : connectWorkspace(pending.workspaceId)
-          void open.then(async sessionId => {
+          void open.then(async openedSessionId => {
             if (disposed) return
+            // A Harness workspace opens on its own latest session; honor an
+            // explicitly aggregated session instead. Virtual backends use the
+            // session resolved against their freshly connected catalog.
+            const sessionId = isVirtualBackend ? openedSessionId : requestedSession ?? openedSessionId
             // Harness <= 0.1.6 exposed `sessions.open()`. Harness 0.2 moved
             // main-view retention to the UI Workspace service, while the
             // Session controller exposes `retain()` for other consumers.

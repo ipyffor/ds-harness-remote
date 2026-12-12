@@ -16,6 +16,7 @@ import type {
 import { ClientModeError, fail, isRecord, ok, readAccountVerification, record } from './client-runtime-contract.js'
 import type { CodexVirtualWorkspaceView } from './codex/virtual-harness.js'
 import { LoopbackPreview } from './loopback-preview.js'
+import type { AggregateHostsResult, AggregateQuery } from './remote-aggregate-store.js'
 import { isAllowedPluginRoute } from './plugin-route-bridge.js'
 import type { AccountVerification, ClientServerApi, OAuthProvider } from './server-api.js'
 
@@ -31,12 +32,13 @@ export interface ClientControlContext {
   preview: LoopbackPreview | undefined
   readonly listRemoteDirectory: (targetDeviceId: string, path?: string, signal?: AbortSignal) => Promise<RemoteDirectoryListing>
   readonly listRemoteWorkspaces: (targetDeviceId: string, signal?: AbortSignal) => Promise<RemoteWorkspaceView[]>
+  readonly aggregateRemoteSessions: (query: AggregateQuery) => Promise<AggregateHostsResult>
   readonly listCodexWorkspaces: (targetDeviceId: string, signal?: AbortSignal) => Promise<CodexVirtualWorkspaceView[]>
-  readonly openRemoteWorkspace: (targetDeviceId: string, path: string, signal?: AbortSignal) => Promise<Record<string, unknown>>
+  readonly openRemoteWorkspace: (targetDeviceId: string, path: string, signal?: AbortSignal, sessionId?: string) => Promise<Record<string, unknown>>
   readonly openCodexWorkspace: (targetDeviceId: string, workspaceId: string, signal?: AbortSignal) => Promise<Record<string, unknown>>
   readonly createCodexWorkspace: (targetDeviceId: string, path: string, signal?: AbortSignal) => Promise<Record<string, unknown>>
   readonly listCursorWorkspaces: (targetDeviceId: string, signal?: AbortSignal, backend?: string) => Promise<AcpVirtualWorkspaceView[]>
-  readonly openCursorWorkspace: (targetDeviceId: string, workspaceId: string, signal?: AbortSignal, backend?: string) => Promise<Record<string, unknown>>
+  readonly openCursorWorkspace: (targetDeviceId: string, workspaceId: string, signal?: AbortSignal, backend?: string, sessionId?: string) => Promise<Record<string, unknown>>
   readonly createCursorWorkspace: (targetDeviceId: string, path: string, signal?: AbortSignal, backend?: string) => Promise<Record<string, unknown>>
   readonly consumeWorkspaceSelection: (selection: RemoteWorkspaceSelection) => Record<string, unknown>
   readonly activeCodexRemote: () => ConnectedRemote | undefined
@@ -56,6 +58,17 @@ type ControlEndpointEntry = readonly [string, ControlEndpointHandler]
 
 const OAUTH_PROVIDER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/
 const DYNAMIC_BACKEND_WORKSPACE_ROUTE = /^([a-z0-9][a-z0-9_-]{0,31})\.(workspaces\.list|workspace\.open|workspace\.create)$/
+const AGGREGATE_HOST_ID = 256
+const MAX_AGGREGATE_HOST_IDS = 8
+
+/** Optional Agent-session selection carried by workspace-open endpoints. */
+function readSessionId(value: Record<string, unknown>): string | undefined {
+  if (value.sessionId === undefined || value.sessionId === null) return undefined
+  if (typeof value.sessionId !== 'string' || value.sessionId.length === 0 || value.sessionId.length > 290) {
+    throw new ClientModeError('INVALID_MESSAGE', 'A valid Agent session is required.')
+  }
+  return value.sessionId
+}
 
 const BACKEND_DISPLAY_LABELS: ReadonlyMap<string, string> = new Map([
   ['cursor', 'Cursor'],
@@ -137,12 +150,33 @@ function buildWorkspaceHandlers(context: ClientControlContext): readonly Control
       if (typeof value.targetDeviceId !== 'string') throw new ClientModeError('INVALID_MESSAGE', 'A Host is required.')
       return context.listRemoteWorkspaces(value.targetDeviceId, signal)
     }],
+    ['sessions.aggregate', (payload) => {
+      const value = payload === undefined ? {} : record(payload)
+      let hostIds: string[] | undefined
+      if (value.hostIds !== undefined) {
+        if (!Array.isArray(value.hostIds) || value.hostIds.length < 1 || value.hostIds.length > MAX_AGGREGATE_HOST_IDS
+          || !value.hostIds.every(hostId => typeof hostId === 'string' && hostId.length >= 1 && hostId.length <= AGGREGATE_HOST_ID)) {
+          throw new ClientModeError('INVALID_MESSAGE', 'At most eight Hosts can be aggregated.')
+        }
+        hostIds = value.hostIds as string[]
+      }
+      if (value.refresh !== undefined && typeof value.refresh !== 'boolean') {
+        throw new ClientModeError('INVALID_MESSAGE', 'Refresh must be a boolean.')
+      }
+      return context.aggregateRemoteSessions({
+        ...(hostIds === undefined ? {} : { hostIds }),
+        ...(value.refresh === undefined ? {} : { refresh: value.refresh }),
+      })
+    }],
     ['workspace.open', (payload, signal) => {
       const value = record(payload)
       if (typeof value.targetDeviceId !== 'string' || typeof value.path !== 'string') {
         throw new ClientModeError('INVALID_MESSAGE', 'A Host and working directory are required.')
       }
-      return context.openRemoteWorkspace(value.targetDeviceId, value.path, signal)
+      const sessionId = readSessionId(value)
+      return sessionId === undefined
+        ? context.openRemoteWorkspace(value.targetDeviceId, value.path, signal)
+        : context.openRemoteWorkspace(value.targetDeviceId, value.path, signal, sessionId)
     }],
     ['acp.workspaces.list', (payload, signal) => {
       const value = record(payload)
@@ -156,7 +190,10 @@ function buildWorkspaceHandlers(context: ClientControlContext): readonly Control
       if (typeof value.targetDeviceId !== 'string' || typeof value.workspaceId !== 'string' || typeof value.backend !== 'string' || value.backend.trim() === '') {
         throw new ClientModeError('INVALID_MESSAGE', 'A Host, ACP backend, and Workspace are required.')
       }
-      return context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, value.backend.trim())
+      const sessionId = readSessionId(value)
+      return sessionId === undefined
+        ? context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, value.backend.trim())
+        : context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, value.backend.trim(), sessionId)
     }],
     ['acp.workspace.create', (payload, signal) => {
       const value = record(payload)
@@ -307,7 +344,10 @@ function matchDynamicBackendWorkspaceRoute(
       if (typeof value.targetDeviceId !== 'string' || typeof value.workspaceId !== 'string') {
         throw new ClientModeError('INVALID_MESSAGE', `A Host and ${label} Workspace are required.`)
       }
-      return context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, backend)
+      const sessionId = readSessionId(value)
+      return sessionId === undefined
+        ? context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, backend)
+        : context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, backend, sessionId)
     }
   }
   return (payload, signal) => {
