@@ -7131,7 +7131,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
           setRefreshingHosts(!1), setBusy(!1);
         }
       }, loadAggregate = async (refresh) => {
-        if (status === void 0 || status.host?.pairingHostOnly === !0) return;
+        if (status?.host?.pairingHostOnly === !0) return;
         let run = ++aggregateRun.current;
         setAggregateBusy(!0), setAggregateError(void 0);
         try {
