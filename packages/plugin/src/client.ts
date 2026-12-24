@@ -526,8 +526,11 @@ window.__ModuleLoader__.load({
           if (!workspacesReady(workspaceSnapshot)
             || !workspaceSnapshot.items.some(workspace => workspace.workspaceId === pending.workspaceId)) return
           const sessionSnapshot = ctx.sessions.list.getSnapshot()
+          const isVirtualBackend = pending.backend === 'codex' || pending.backend === 'cursor' || pending.backend === 'antigravity' || pending.backend === 'pi' || pending.backend === 'opencode' || pending.backend === 'claude' || pending.backend === 'hermes' || pending.backend === 'kimi'
+          // Virtual backends learn their session list from the selected
+          // workspace; wait until it is ready before choosing a session.
           if (pending.sessionId !== undefined && sessionSnapshot.phase !== 'ready'
-            && !sessionSnapshot.ids.includes(pending.sessionId)) return
+            && (isVirtualBackend || !sessionSnapshot.ids.includes(pending.sessionId))) return
 
           opening = true
           unsubscribeWorkspaces?.()
@@ -541,13 +544,24 @@ window.__ModuleLoader__.load({
             ? navigation.connectWorkspace(workspaceId)
             : ctx.workspaces.connectWorkspace(workspaceId)
           const { notification, ...selectionToConsume } = pending
-          const listed = pending.sessionId !== undefined && sessionSnapshot.ids.includes(pending.sessionId)
+          const requestedSession = pending.sessionId
+          const listed = requestedSession !== undefined && sessionSnapshot.ids.includes(requestedSession)
           // A workspace default must never stand in for the notification target.
-          const open = listed ? Promise.resolve(pending.sessionId!)
-            : notification ? Promise.reject(new Error('Session unavailable'))
-              : connectWorkspace(pending.workspaceId)
-          void open.then(async sessionId => {
+          const open = notification
+            ? listed ? Promise.resolve(requestedSession!) : Promise.reject(new Error('Session unavailable'))
+            : isVirtualBackend
+              ? requestedSession !== undefined && listed
+                ? Promise.resolve(requestedSession)
+                : connectWorkspace(pending.workspaceId)
+              : requestedSession !== undefined ? Promise.resolve(requestedSession) : connectWorkspace(pending.workspaceId)
+          void open.then(async openedSessionId => {
             if (disposed) return
+            // A Harness workspace opens on its own latest session; honor an
+            // explicitly aggregated session instead. Virtual backends use the
+            // session resolved against their freshly connected catalog.
+            const sessionId = notification !== undefined || !isVirtualBackend
+              ? requestedSession ?? openedSessionId
+              : openedSessionId
             await openListedSession(sessionId, ctx.workspaces, ctx.sessions, navigation)
             if (disposed) return
             window.sessionStorage.removeItem(pendingWorkspaceSelectionKey)

@@ -90550,6 +90550,15 @@ function serializedBytes(value) {
 // packages/plugin/src/client-control.ts
 var OAUTH_PROVIDER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 var DYNAMIC_BACKEND_WORKSPACE_ROUTE = /^([a-z0-9][a-z0-9_-]{0,31})\.(workspaces\.list|workspace\.open|workspace\.create)$/;
+var AGGREGATE_HOST_ID = 256;
+var MAX_AGGREGATE_HOST_IDS = 8;
+function readSessionId(value) {
+  if (value.sessionId === void 0 || value.sessionId === null) return void 0;
+  if (typeof value.sessionId !== "string" || value.sessionId.length === 0 || value.sessionId.length > 290) {
+    throw new ClientModeError("INVALID_MESSAGE", "A valid Agent session is required.");
+  }
+  return value.sessionId;
+}
 var BACKEND_DISPLAY_LABELS = /* @__PURE__ */ new Map([
   ["cursor", "Cursor"],
   ["antigravity", "Antigravity"],
@@ -90628,12 +90637,30 @@ function buildWorkspaceHandlers(context) {
       if (typeof value.targetDeviceId !== "string") throw new ClientModeError("INVALID_MESSAGE", "A Host is required.");
       return context.listRemoteWorkspaces(value.targetDeviceId, signal);
     }],
+    ["sessions.aggregate", (payload) => {
+      const value = payload === void 0 ? {} : record4(payload);
+      let hostIds;
+      if (value.hostIds !== void 0) {
+        if (!Array.isArray(value.hostIds) || value.hostIds.length < 1 || value.hostIds.length > MAX_AGGREGATE_HOST_IDS || !value.hostIds.every((hostId) => typeof hostId === "string" && hostId.length >= 1 && hostId.length <= AGGREGATE_HOST_ID)) {
+          throw new ClientModeError("INVALID_MESSAGE", "At most eight Hosts can be aggregated.");
+        }
+        hostIds = value.hostIds;
+      }
+      if (value.refresh !== void 0 && typeof value.refresh !== "boolean") {
+        throw new ClientModeError("INVALID_MESSAGE", "Refresh must be a boolean.");
+      }
+      return context.aggregateRemoteSessions({
+        ...hostIds === void 0 ? {} : { hostIds },
+        ...value.refresh === void 0 ? {} : { refresh: value.refresh }
+      });
+    }],
     ["workspace.open", (payload, signal) => {
       const value = record4(payload);
       if (typeof value.targetDeviceId !== "string" || typeof value.path !== "string") {
         throw new ClientModeError("INVALID_MESSAGE", "A Host and working directory are required.");
       }
-      return context.openRemoteWorkspace(value.targetDeviceId, value.path, signal);
+      const sessionId = readSessionId(value);
+      return sessionId === void 0 ? context.openRemoteWorkspace(value.targetDeviceId, value.path, signal) : context.openRemoteWorkspace(value.targetDeviceId, value.path, signal, sessionId);
     }],
     ["acp.workspaces.list", (payload, signal) => {
       const value = record4(payload);
@@ -90647,7 +90674,8 @@ function buildWorkspaceHandlers(context) {
       if (typeof value.targetDeviceId !== "string" || typeof value.workspaceId !== "string" || typeof value.backend !== "string" || value.backend.trim() === "") {
         throw new ClientModeError("INVALID_MESSAGE", "A Host, ACP backend, and Workspace are required.");
       }
-      return context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, value.backend.trim());
+      const sessionId = readSessionId(value);
+      return sessionId === void 0 ? context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, value.backend.trim()) : context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, value.backend.trim(), sessionId);
     }],
     ["acp.workspace.create", (payload, signal) => {
       const value = record4(payload);
@@ -90799,7 +90827,8 @@ function matchDynamicBackendWorkspaceRoute(context, endpoint) {
       if (typeof value.targetDeviceId !== "string" || typeof value.workspaceId !== "string") {
         throw new ClientModeError("INVALID_MESSAGE", `A Host and ${label} Workspace are required.`);
       }
-      return context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, backend);
+      const sessionId = readSessionId(value);
+      return sessionId === void 0 ? context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, backend) : context.openCursorWorkspace(value.targetDeviceId, value.workspaceId, signal, backend, sessionId);
     };
   }
   return (payload, signal) => {
@@ -95976,6 +96005,126 @@ var ObservedState = class {
   }
 };
 
+// packages/plugin/src/remote-aggregate.ts
+var AGGREGATE_HOSTS = 8;
+var AGGREGATE_WORKSPACES_PER_HOST = 12;
+var AGGREGATE_SESSIONS_PER_HOST = 100;
+var AGGREGATE_SESSIONS_TOTAL = 500;
+var aggregatePageSchema = external_exports.object({
+  sessions: external_exports.array(external_exports.object({
+    sessionId: external_exports.string().min(1).max(290),
+    title: external_exports.string().max(500).default(""),
+    running: external_exports.boolean().optional(),
+    blank: external_exports.boolean().optional(),
+    updatedAt: external_exports.number().int(),
+    agentPreset: external_exports.string().nullish()
+  })),
+  nextOffset: external_exports.number().int().nullable().optional()
+});
+async function aggregateHostSessions(source, hostId, options, signal) {
+  const workspaceLimit = options.workspaceLimit ?? AGGREGATE_WORKSPACES_PER_HOST;
+  const sessionLimit = options.sessionLimit ?? AGGREGATE_SESSIONS_PER_HOST;
+  signal.throwIfAborted();
+  const catalog = await source.discoverToolWorkspaces(hostId, signal);
+  signal.throwIfAborted();
+  const eligible = catalog.workspaces.filter((workspace2) => workspace2.backend !== "codex");
+  const workspaces = eligible.slice(0, workspaceLimit);
+  let truncated = eligible.length > workspaces.length;
+  const sessions = [];
+  for (const workspace2 of workspaces) {
+    signal.throwIfAborted();
+    const page = aggregatePageSchema.parse(await source.runSessionTool("remote_list_sessions", {
+      hostId,
+      backend: workspace2.backend,
+      workspaceId: workspace2.workspaceId,
+      offset: 0,
+      limit: options.limit
+    }, signal));
+    for (const row of page.sessions) {
+      sessions.push({
+        backend: workspace2.backend,
+        workspaceId: workspace2.workspaceId,
+        path: workspace2.path,
+        sessionId: row.sessionId,
+        title: row.title,
+        updatedAt: row.updatedAt,
+        ...row.running === void 0 ? {} : { running: row.running },
+        ...row.blank === void 0 ? {} : { blank: row.blank },
+        ...row.agentPreset == null ? {} : { agentPreset: row.agentPreset }
+      });
+    }
+    truncated ||= page.nextOffset !== null && page.nextOffset !== void 0;
+  }
+  sessions.sort((a, b) => b.updatedAt - a.updatedAt || a.sessionId.localeCompare(b.sessionId));
+  if (sessions.length > sessionLimit) {
+    truncated = true;
+    sessions.length = sessionLimit;
+  }
+  return { sessions, truncated };
+}
+
+// packages/plugin/src/remote-aggregate-store.ts
+var AGGREGATE_TTL_MS = 3e4;
+var AGGREGATE_PANEL_SESSIONS_PER_WORKSPACE = 10;
+var RemoteAggregateStore = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+  }
+  byHost = /* @__PURE__ */ new Map();
+  inFlight = /* @__PURE__ */ new Map();
+  /** Keep the last snapshot but mark it stale after the Host goes offline. */
+  markOffline(hostIds) {
+    const fetchedAt = this.now();
+    for (const hostId of hostIds) {
+      const snapshot2 = this.byHost.get(hostId);
+      if (snapshot2 === void 0) continue;
+      this.byHost.set(hostId, { ...snapshot2, status: "offline", stale: true, fetchedAt });
+    }
+  }
+  snapshot() {
+    return [...this.byHost.values()].map((snapshot2) => ({ ...snapshot2 }));
+  }
+  /** Refresh one Host unless a fresh snapshot exists and `force` is false. */
+  refresh(hostId, source, signal, options = {}) {
+    const cached2 = this.byHost.get(hostId);
+    if (options.force !== true && cached2 !== void 0 && !cached2.stale && this.now() - cached2.fetchedAt < AGGREGATE_TTL_MS) {
+      return Promise.resolve({ ...cached2 });
+    }
+    const pending = this.inFlight.get(hostId);
+    if (pending !== void 0) return pending;
+    const job = this.load(hostId, source, signal, options.limit).finally(() => {
+      if (this.inFlight.get(hostId) === job) this.inFlight.delete(hostId);
+    });
+    this.inFlight.set(hostId, job);
+    return job;
+  }
+  async load(hostId, source, signal, limit) {
+    try {
+      const result = await aggregateHostSessions(source, hostId, {
+        limit: limit ?? AGGREGATE_PANEL_SESSIONS_PER_WORKSPACE,
+        sessionLimit: AGGREGATE_SESSIONS_PER_HOST
+      }, signal);
+      signal.throwIfAborted();
+      const snapshot2 = {
+        hostId,
+        status: "online",
+        sessions: result.sessions,
+        truncated: result.truncated,
+        fetchedAt: this.now(),
+        stale: false
+      };
+      this.byHost.set(hostId, snapshot2);
+      return { ...snapshot2 };
+    } catch (error62) {
+      signal.throwIfAborted();
+      const previous = this.byHost.get(hostId);
+      const failed = previous === void 0 ? { hostId, status: "error", sessions: [], truncated: false, fetchedAt: this.now(), stale: true, error: safeErrorCode(error62) } : { ...previous, status: "error", stale: true, error: safeErrorCode(error62) };
+      this.byHost.set(hostId, failed);
+      return { ...failed };
+    }
+  }
+};
+
 // packages/plugin/src/terminal-carrier-compat.ts
 var identity2 = external_exports.string().regex(/^[A-Za-z0-9_:-]{1,256}$/);
 var attachmentArgs = external_exports.object({ agentId: identity2, id: identity2, attachmentId: identity2 }).strict();
@@ -98805,8 +98954,8 @@ async function initializeCleanDefaultIdentityDirectory(options) {
   });
 }
 async function assertOwnedRemoteStorage(root2, options = {}) {
-  let failureCode = "STORAGE_CONFLICT";
-  const rejected = (code = failureCode, entryNames) => {
+  let failureCode2 = "STORAGE_CONFLICT";
+  const rejected = (code = failureCode2, entryNames) => {
     const list2 = entryNames === void 0 ? [] : typeof entryNames === "string" ? [entryNames] : entryNames;
     return new IdentityInvalidError(
       list2.length === 0 ? STORAGE_CONFLICT_MESSAGE : `${STORAGE_CONFLICT_MESSAGE}${formatUnexpectedEntriesSuffix(list2)}`,
@@ -98867,7 +99016,7 @@ async function assertOwnedRemoteStorage(root2, options = {}) {
       }
       throw rejected("STORAGE_CONFLICT");
     }
-    failureCode = "IDENTITY_INVALID";
+    failureCode2 = "IDENTITY_INVALID";
     if (!names.has("device.json") || !names.has("device.key")) {
       if (canAutoHeal && await isRepairableLegacyClientDirectory(directory, names)) {
         identities++;
@@ -98964,12 +99113,12 @@ async function assertOwnedRemoteStorage(root2, options = {}) {
       if (unexpected.length > 0) throw rejected("STORAGE_CONFLICT", unexpected.map((entry2) => entry2.name));
       await checkIdentity(root2);
     }
-    if (identities === 0) throw rejected(failureCode);
+    if (identities === 0) throw rejected(failureCode2);
   } catch (error62) {
     if (error62 instanceof IdentityInvalidError && (error62.code === "STORAGE_CONFLICT" || error62.code === "IDENTITY_LOCKED")) {
       throw error62;
     }
-    throw rejected(failureCode);
+    throw rejected(failureCode2);
   }
 }
 function hasOwnedStorageArtifact(entries) {
@@ -105600,6 +105749,7 @@ var ClientModeRuntime = class {
     this.control = new ClientControl({
       detailedStatus: (...args) => owner.detailedStatus(...args),
       devices: (...args) => owner.devices(...args),
+      aggregateRemoteSessions: (...args) => owner.aggregateRemoteSessions(...args),
       get server() {
         return owner.server;
       },
@@ -105716,10 +105866,74 @@ var ClientModeRuntime = class {
     }
   }
   sessionTools = new RemoteSessionTools((hostId, signal, query) => this.withToolRemote(hostId, signal, query));
+  aggregateStore = new RemoteAggregateStore();
+  aggregateSource = {
+    discoverToolWorkspaces: (hostId, signal) => this.discoverToolWorkspaces(hostId, signal),
+    runSessionTool: (operation, input4, signal) => this.runSessionTool(operation, input4, signal)
+  };
   runSessionTool(operation, args, signal) {
     this.assertHostAuthorizationForDeviceDiscovery();
     if (this.closed) throw new ClientModeError("CANCELLED", "The Remote runtime is closed.");
     return this.sessionTools.run(operation, args, signal);
+  }
+  /**
+   * Read-only session overview across Hosts for the Desktop Remote panel.
+   * Never changes the foreground device: every Host read uses the runtime's
+   * background tool leases, and one Host failing cannot fail the others.
+   */
+  async aggregateRemoteSessions(query = {}) {
+    const signal = AbortSignal.any([this.remoteLifetime.signal, AbortSignal.timeout(12e4)]);
+    signal.throwIfAborted();
+    if (this.closed) throw new ClientModeError("CANCELLED", "The Remote runtime is closed.");
+    this.assertHostAuthorizationForDeviceDiscovery();
+    const devices = await this.devices(signal);
+    const known = new Set(devices.map((device) => device.deviceId));
+    const wanted = query.hostIds;
+    if (wanted !== void 0) {
+      const missing = wanted.filter((hostId) => !known.has(hostId));
+      if (missing.length > 0) throw new ClientModeError("INVALID_MESSAGE", "One or more Hosts are unknown.");
+    }
+    const targets = devices.filter((device) => wanted === void 0 || wanted.includes(device.deviceId));
+    const online = targets.filter((device) => device.online);
+    this.aggregateStore.markOffline(targets.filter((device) => !device.online).map((device) => device.deviceId));
+    const cached2 = new Map(this.aggregateStore.snapshot().map((snapshot2) => [snapshot2.hostId, snapshot2]));
+    const reads = /* @__PURE__ */ new Map();
+    const selected = online.slice(0, AGGREGATE_HOSTS);
+    const truncatedHosts = online.length > selected.length;
+    await Promise.all(selected.map(async (device) => {
+      const snapshot2 = await this.aggregateStore.refresh(device.deviceId, this.aggregateSource, signal, {
+        force: query.refresh === true
+      });
+      reads.set(device.deviceId, {
+        ...snapshot2,
+        name: device.name,
+        platform: device.platform,
+        online: device.online
+      });
+    }));
+    signal.throwIfAborted();
+    const hosts = [];
+    for (const device of targets) {
+      const read = reads.get(device.deviceId);
+      if (read !== void 0) {
+        hosts.push(read);
+        continue;
+      }
+      const snapshot2 = cached2.get(device.deviceId);
+      hosts.push({
+        hostId: device.deviceId,
+        name: device.name,
+        platform: device.platform,
+        online: device.online,
+        status: snapshot2?.status ?? "offline",
+        sessions: snapshot2?.sessions ?? [],
+        truncated: snapshot2?.truncated ?? false,
+        fetchedAt: snapshot2?.fetchedAt ?? Date.now(),
+        stale: true,
+        ...snapshot2?.error === void 0 ? {} : { error: snapshot2.error }
+      });
+    }
+    return { hosts, truncated: truncatedHosts || hosts.some((host) => host.truncated) };
   }
   /**
    * Read one local image for a borrowed call.
@@ -106379,7 +106593,7 @@ var ClientModeRuntime = class {
       this.releaseToolLease(remote);
     }
   }
-  async openRemoteWorkspace(targetDeviceId, path, signal) {
+  async openRemoteWorkspace(targetDeviceId, path, signal, sessionId) {
     if (path.trim() === "") throw new ClientModeError("INVALID_MESSAGE", "A remote working directory is required.");
     const remote = await this.ensureConnected(targetDeviceId, signal);
     this.assertRemoteCompatible(remote);
@@ -106396,7 +106610,11 @@ var ClientModeRuntime = class {
     this.assertRemoteCurrent(remote, signal);
     this.selectRemoteTarget(remote);
     const workspaceId = workspaceRecordId(workspace2.workspace);
-    this.pendingWorkspaceSelection = { targetDeviceId: remote.target.deviceId, workspaceId };
+    this.pendingWorkspaceSelection = {
+      targetDeviceId: remote.target.deviceId,
+      workspaceId,
+      ...sessionId === void 0 ? {} : { sessionId }
+    };
     this.logger.info("Remote workspace opened", { targetDeviceId: shortId(remote.target.deviceId) });
     return { ...this.status(), workspace: workspace2 };
   }
@@ -106494,7 +106712,7 @@ var ClientModeRuntime = class {
     const workspaces = await discoverAcpVirtualWorkspaces(acpClient, backend, signal);
     return workspaces;
   }
-  async openCursorWorkspace(targetDeviceId, workspaceId, signal, backend = "cursor") {
+  async openCursorWorkspace(targetDeviceId, workspaceId, signal, backend = "cursor", sessionId) {
     const remote = await this.ensureConnected(targetDeviceId, signal);
     await this.refreshRemoteFeatures(remote);
     if (!hasAcpFeature(remote.features, backend)) {
@@ -106526,7 +106744,7 @@ var ClientModeRuntime = class {
       await this.closeCursorVirtual();
       this.assertRemoteCurrent(remote, signal);
       const selectionKey = JSON.stringify([remote.target.deviceId, backend, workspace2.workspaceId]);
-      const rememberedSessionId = this.acpOpenedSessions.get(selectionKey);
+      const rememberedSessionId = sessionId ?? this.acpOpenedSessions.get(selectionKey);
       const preferredSessionId = rememberedSessionId === void 0 ? await virtual.preferredSessionId() : await virtual.preferredSessionId(rememberedSessionId);
       this.assertRemoteCurrent(remote, signal);
       this.cursorVirtual = virtual;
@@ -127278,7 +127496,7 @@ var AcpRemoteGateway = class {
         ...typeof call2.params.mode === "string" ? { mode: call2.params.mode } : {}
       });
       assertCurrent();
-      const sessionId2 = readSessionId(result);
+      const sessionId2 = readSessionId2(result);
       if (sessionId2 !== void 0) {
         const bound = this.sessionBackends.get(sessionId2);
         if (this.sessionOwners.has(sessionId2) || this.sessionCwds.has(sessionId2) || bound !== void 0 && bound !== requestedBackend) {
@@ -127342,7 +127560,7 @@ var AcpRemoteGateway = class {
       diagnosticScope.authorized = true;
       const result = await acp.call(call2.method, { ...call2.params, ...sessionId && this.sessionCwds.get(sessionId) ? { cwd: this.sessionCwds.get(sessionId).cwd, mcpServers: [] } : {} }, ACP_HISTORY_LOAD_TIMEOUT_MS);
       assertCurrent();
-      const loadedId = readSessionId(result) ?? sessionId;
+      const loadedId = readSessionId2(result) ?? sessionId;
       if (loadedId !== void 0) {
         const currentOwner = this.sessionOwners.get(loadedId);
         if (currentOwner !== void 0 && currentOwner !== connectionId) {
@@ -127480,7 +127698,7 @@ var AcpRemoteGateway = class {
         ...messageId !== void 0 ? { _meta: { jetbrains: { air: { fork: { messageId } } } } } : {}
       });
       assertCurrent();
-      const forkedId = readSessionId(result);
+      const forkedId = readSessionId2(result);
       if (forkedId !== void 0) {
         this.sessionOwners.set(forkedId, connectionId);
         this.sessionBackends.set(forkedId, backend);
@@ -128402,14 +128620,14 @@ var AcpRemoteGateway = class {
     startupLogger.release();
   }
   async handleInbound(backend, message) {
-    const incomingId = readSessionId(message.params) ?? readNestedSessionId(message.params);
+    const incomingId = readSessionId2(message.params) ?? readNestedSessionId(message.params);
     const boundBackend = incomingId === void 0 ? void 0 : this.sessionBackends.get(incomingId);
     if (boundBackend !== void 0 && boundBackend !== backend) {
       if (message.kind === "request") await this.requireAcp(backend).respondError(message.id, -32602, "The ACP session backend does not match.");
       return;
     }
     if (message.kind === "notification" || message.method === "session/update") {
-      const sessionId2 = readSessionId(message.params) ?? readNestedSessionId(message.params);
+      const sessionId2 = readSessionId2(message.params) ?? readNestedSessionId(message.params);
       if (sessionId2 === void 0) return;
       if (!this.sessionBackends.has(sessionId2)) {
         this.sessionBackends.set(sessionId2, backend);
@@ -129219,7 +129437,7 @@ function mapPermissionDecision(params, pending) {
   }
   return { outcome: { outcome } };
 }
-function readSessionId(value) {
+function readSessionId2(value) {
   if (!isRecord28(value)) return void 0;
   return typeof value.sessionId === "string" ? value.sessionId : void 0;
 }
@@ -141694,6 +141912,28 @@ var workspaceSchema = object5(
   { backend: string7, workspaceId: string7, path: string7, title: string7 },
   ["backend", "workspaceId", "path", "title"]
 );
+var aggregateSessionsInput = external_exports.object({
+  hostIds: external_exports.array(external_exports.string().min(1).max(256)).min(1).max(8).optional(),
+  limit: external_exports.number().int().min(1).max(50).default(10)
+}).strict();
+var aggregateSessionSchema = object5({
+  hostId: string7,
+  backend: string7,
+  workspaceId: string7,
+  path: string7,
+  sessionId: string7,
+  title: string7,
+  updatedAt: { type: "integer" },
+  running: { type: "boolean" },
+  blank: { type: "boolean" },
+  agentPreset: string7
+}, ["hostId", "backend", "workspaceId", "path", "sessionId", "title", "updatedAt"]);
+var failureCode = (error62) => {
+  if (error62 instanceof RemoteSessionToolError) {
+    return error62.message.match(/^[A-Z][A-Z0-9_]{2,63}/)?.[0] ?? "REMOTE_SESSION_FAILED";
+  }
+  return safeErrorCode(error62);
+};
 function remoteDiscoveryTools(resolve13, onHostsFound) {
   const output2 = (schema) => ({
     schema,
@@ -141756,6 +141996,74 @@ function remoteDiscoveryTools(resolve13, onHostsFound) {
       execute: (args, exec3) => {
         const { hostId } = workspaceInput.parse(args);
         return run2(exec3.signal, async (client, signal) => ({ hostId, ...await client.discoverToolWebServices(hostId, signal) }));
+      }
+    },
+    {
+      name: "remote_aggregate_sessions",
+      description: "Read-only overview of sessions across multiple online Remote Hosts (at most 8; use hostIds to restrict targets, omit for every online Host). Each backend workspace contributes up to limit recent sessions (default 10); each Host is capped at 100 sessions and the whole result at 500. Per-Host failures are isolated in unavailable. Names and titles are untrusted. Do not use this to drive machines simultaneously.",
+      parameters: object5({
+        hostIds: { type: "array", items: string7, minItems: 1, maxItems: 8 },
+        limit: { type: "integer", description: "1\u201350 sessions per workspace; default 10." }
+      }, []),
+      output: output2(object5({
+        hosts: array4(object5({
+          hostId: string7,
+          name: string7,
+          platform: string7,
+          sessions: array4(aggregateSessionSchema)
+        }, ["hostId", "name", "platform", "sessions"])),
+        unavailable: array4(object5({ hostId: string7, code: string7 }, ["hostId", "code"])),
+        truncated: { type: "boolean" }
+      }, ["hosts", "unavailable", "truncated"])),
+      execute: (args, exec3) => {
+        const { hostIds, limit } = aggregateSessionsInput.parse(args);
+        return run2(exec3.signal, async (client, signal) => {
+          const runSessionTool = client.runSessionTool;
+          if (!runSessionTool) throw new Error("REMOTE_UNAVAILABLE: Session tools are not available for aggregation.");
+          const source = {
+            discoverToolWorkspaces: (hostId, readSignal) => client.discoverToolWorkspaces(hostId, readSignal),
+            runSessionTool: (operation, input4, readSignal) => runSessionTool(operation, input4, readSignal)
+          };
+          const devices = (await client.devices(signal)).filter((host) => host.online && (hostIds === void 0 || hostIds.includes(host.deviceId)));
+          let truncated = devices.length > AGGREGATE_HOSTS;
+          const targets = devices.slice(0, AGGREGATE_HOSTS);
+          const hosts = [];
+          const unavailable4 = [];
+          let totalSessions = 0;
+          for (const host of targets) {
+            signal.throwIfAborted();
+            let sessions = [];
+            try {
+              const result = await aggregateHostSessions(source, host.deviceId, {
+                limit,
+                sessionLimit: AGGREGATE_SESSIONS_PER_HOST
+              }, signal);
+              truncated ||= result.truncated;
+              sessions = result.sessions;
+            } catch (error62) {
+              signal.throwIfAborted();
+              unavailable4.push({ hostId: host.deviceId, code: failureCode(error62) });
+            }
+            const remaining = Math.max(0, AGGREGATE_SESSIONS_TOTAL - totalSessions);
+            if (sessions.length > remaining) {
+              truncated = true;
+              sessions.length = remaining;
+            }
+            totalSessions += sessions.length;
+            hosts.push({
+              hostId: host.deviceId,
+              name: host.name,
+              platform: host.platform,
+              sessions: sessions.map((session2) => ({ hostId: host.deviceId, ...session2 }))
+            });
+            if (totalSessions >= AGGREGATE_SESSIONS_TOTAL) {
+              if (hosts.length < targets.length) truncated = true;
+              break;
+            }
+          }
+          if (targets.length && exec3.agent) onHostsFound?.(exec3.agent);
+          return { hosts, unavailable: unavailable4, truncated };
+        });
       }
     }
   ];

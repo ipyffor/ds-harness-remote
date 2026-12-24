@@ -51,7 +51,7 @@ it('admits operations only in the agent that found an online Host or sent a Host
     expect(names(a)).toEqual(initial)
     devices.mockResolvedValueOnce([{ deviceId: 'test', online: true }])
     await discover(a)
-    expect(names(a)).toHaveLength(15)
+    expect(names(a)).toHaveLength(16)
     expect(names(b)).toEqual(initial)
     if (scoped) expect(scoped.get('remote_send_message', a)?.name).toBe('remote_send_message')
 
@@ -70,6 +70,6 @@ it('admits operations only in the agent that found an online Host or sent a Host
 
 it('keeps every tool available on Harness without per-agent tool registration', () => {
   const { names, on } = setup('legacy')
-  expect(new Set(names({})).size).toBe(15)
+  expect(new Set(names({})).size).toBe(16)
   expect(on).not.toHaveBeenCalled()
 })

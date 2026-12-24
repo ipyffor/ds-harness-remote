@@ -20,6 +20,7 @@ function createMockContext(overrides: Partial<ClientControlContext> = {}) {
   const context: ClientControlContext = {
     detailedStatus: vi.fn(async () => ({ mode: 'local' })),
     devices: vi.fn(async () => []),
+    aggregateRemoteSessions: vi.fn(async () => ({ hosts: [], truncated: false })),
     server: {
       hasStoredAuthorization: vi.fn(async () => true),
       oauthProviders: vi.fn(async () => ['zhihu', 'github']),
@@ -418,6 +419,65 @@ describe('ClientControl', () => {
       value: { ok: true },
     })
     expect(context.ackAttentionUnread).toHaveBeenCalledWith({ itemIds: ['item-1'] })
+  })
+
+  it('aggregates Host sessions without changing the foreground device', async () => {
+    const signal = new AbortController().signal
+    const { context } = createMockContext()
+    const control = new ClientControl(context)
+
+    const res = await control.handleControl('sessions.aggregate', { hostIds: ['h1'], refresh: true }, signal)
+
+    expect(res).toEqual({ ok: true, value: { hosts: [], truncated: false } })
+    expect(context.aggregateRemoteSessions).toHaveBeenCalledWith({ hostIds: ['h1'], refresh: true })
+  })
+
+  it('rejects malformed aggregate requests', async () => {
+    const signal = new AbortController().signal
+    const { context } = createMockContext()
+    const control = new ClientControl(context)
+
+    await runScenarios([
+      {
+        name: 'more than eight Host ids',
+        run: async () => {
+          const res = await control.handleControl('sessions.aggregate', { hostIds: Array.from({ length: 9 }, (_, index) => `h${index}`) }, signal)
+          expect(res).toMatchObject({
+            ok: false,
+            error: { message: 'At most eight Hosts can be aggregated.', details: { remoteCode: 'INVALID_MESSAGE' } },
+          })
+          expect(context.aggregateRemoteSessions).not.toHaveBeenCalled()
+        },
+      },
+      {
+        name: 'non-boolean refresh',
+        run: async () => {
+          const res = await control.handleControl('sessions.aggregate', { refresh: 'yes' }, signal)
+          expect(res).toMatchObject({
+            ok: false,
+            error: { message: 'Refresh must be a boolean.', details: { remoteCode: 'INVALID_MESSAGE' } },
+          })
+        },
+      },
+    ])
+  })
+
+  it('forwards an explicit Agent session when opening a workspace', async () => {
+    const signal = new AbortController().signal
+    const { context } = createMockContext()
+    const control = new ClientControl(context)
+
+    await control.handleControl('workspace.open', { targetDeviceId: 'h1', path: '/work', sessionId: 's-1' }, signal)
+    expect(context.openRemoteWorkspace).toHaveBeenCalledWith('h1', '/work', signal, 's-1')
+
+    await control.handleControl('acp.workspace.open', { targetDeviceId: 'h1', backend: 'pi', workspaceId: 'w1', sessionId: 's-2' }, signal)
+    expect(context.openCursorWorkspace).toHaveBeenCalledWith('h1', 'w1', signal, 'pi', 's-2')
+
+    const invalid = await control.handleControl('workspace.open', { targetDeviceId: 'h1', path: '/work', sessionId: 'x'.repeat(291) }, signal)
+    expect(invalid).toMatchObject({
+      ok: false,
+      error: { message: 'A valid Agent session is required.', details: { remoteCode: 'INVALID_MESSAGE' } },
+    })
   })
 
   it('fails closed with METHOD_NOT_FOUND for unknown endpoints and Object.prototype keys', async () => {

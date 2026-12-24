@@ -44,6 +44,7 @@ describe('Remote discovery authority and lifecycle', () => {
       discoverToolWebServices: vi.fn(async () => ({ ports: [5173, 8080] })),
     }
     const [hosts, workspaces, webServices] = remoteDiscoveryTools(() => client)
+    expect(remoteDiscoveryTools(() => client).map(tool => tool.name)).toContain('remote_aggregate_sessions')
     const exec = { signal: new AbortController().signal }
     expect(await hosts!.execute({}, exec)).toEqual({ hosts: [{ hostId: 'online', name: 'Host', platform: 'linux' }] })
     for (const args of [{ hostId: '' }, { hostId: 'online', method: 'session/create' }, { hostId: 'online', path: '/tmp' }]) {

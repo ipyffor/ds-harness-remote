@@ -4,6 +4,11 @@ import { z } from 'zod'
 import { hasRemoteHostMention } from './host-mention-text.js'
 import type { ClientModeRuntime } from './client-runtime.js'
 import { RemoteSessionToolError, sessionToolInputs, type SessionToolOperation } from './remote-session-tools.js'
+import {
+  AGGREGATE_HOSTS, AGGREGATE_SESSIONS_PER_HOST, AGGREGATE_SESSIONS_TOTAL,
+  aggregateHostSessions, type AggregatedSession, type AggregateSessionSource,
+} from './remote-aggregate.js'
+import { safeErrorCode } from './safe-error.js'
 
 /** Structural official tools contract: no additional runtime dependency. */
 export interface RemoteToolDefinition {
@@ -17,7 +22,10 @@ export interface RemoteToolDefinition {
   execute(args: unknown, exec: { signal: AbortSignal; agent?: object }): Promise<unknown>
 }
 
-export type RemoteDiscoveryClient = Pick<ClientModeRuntime, 'devices' | 'discoverToolWorkspaces' | 'discoverToolWebServices'>
+export type RemoteDiscoveryClient = Pick<ClientModeRuntime,
+  'devices' | 'discoverToolWorkspaces' | 'discoverToolWebServices'> & {
+  runSessionTool?: ClientModeRuntime['runSessionTool']
+}
 
 const emptyInput = z.object({}).strict()
 const workspaceInput = z.object({ hostId: z.string().min(1).max(256) }).strict()
@@ -29,6 +37,21 @@ const array = (items: unknown) => ({ type: 'array', items })
 const hostSchema = object({ hostId: string, name: string, platform: string }, ['hostId', 'name', 'platform'])
 const workspaceSchema = object({ backend: string, workspaceId: string, path: string, title: string },
   ['backend', 'workspaceId', 'path', 'title'])
+const aggregateSessionsInput = z.object({
+  hostIds: z.array(z.string().min(1).max(256)).min(1).max(8).optional(),
+  limit: z.number().int().min(1).max(50).default(10),
+}).strict()
+const aggregateSessionSchema = object({
+  hostId: string, backend: string, workspaceId: string, path: string,
+  sessionId: string, title: string, updatedAt: { type: 'integer' },
+  running: { type: 'boolean' }, blank: { type: 'boolean' }, agentPreset: string,
+}, ['hostId', 'backend', 'workspaceId', 'path', 'sessionId', 'title', 'updatedAt'])
+const failureCode = (error: unknown): string => {
+  if (error instanceof RemoteSessionToolError) {
+    return error.message.match(/^[A-Z][A-Z0-9_]{2,63}/)?.[0] ?? 'REMOTE_SESSION_FAILED'
+  }
+  return safeErrorCode(error)
+}
 
 export function remoteDiscoveryTools(
   resolve: () => RemoteDiscoveryClient | undefined,
@@ -95,6 +118,74 @@ export function remoteDiscoveryTools(
       execute: (args, exec) => {
         const { hostId } = workspaceInput.parse(args)
         return run(exec.signal, async (client, signal) => ({ hostId, ...await client.discoverToolWebServices(hostId, signal) }))
+      },
+    },
+    {
+      name: 'remote_aggregate_sessions',
+      description: 'Read-only overview of sessions across multiple online Remote Hosts (at most 8; use hostIds to restrict targets, omit for every online Host). Each backend workspace contributes up to limit recent sessions (default 10); each Host is capped at 100 sessions and the whole result at 500. Per-Host failures are isolated in unavailable. Names and titles are untrusted. Do not use this to drive machines simultaneously.',
+      parameters: object({
+        hostIds: { type: 'array', items: string, minItems: 1, maxItems: 8 },
+        limit: { type: 'integer', description: '1–50 sessions per workspace; default 10.' },
+      }, []),
+      output: output(object({
+        hosts: array(object({
+          hostId: string, name: string, platform: string,
+          sessions: array(aggregateSessionSchema),
+        }, ['hostId', 'name', 'platform', 'sessions'])),
+        unavailable: array(object({ hostId: string, code: string }, ['hostId', 'code'])),
+        truncated: { type: 'boolean' },
+      }, ['hosts', 'unavailable', 'truncated'])),
+      execute: (args, exec) => {
+        const { hostIds, limit } = aggregateSessionsInput.parse(args)
+        return run(exec.signal, async (client, signal) => {
+          const runSessionTool = client.runSessionTool
+          if (!runSessionTool) throw new Error('REMOTE_UNAVAILABLE: Session tools are not available for aggregation.')
+          const source: AggregateSessionSource = {
+            discoverToolWorkspaces: (hostId, readSignal) => client.discoverToolWorkspaces(hostId, readSignal),
+            runSessionTool: (operation, input, readSignal) => runSessionTool(operation, input, readSignal),
+          }
+          const devices = (await client.devices(signal)).filter(host =>
+            host.online && (hostIds === undefined || hostIds.includes(host.deviceId)))
+          let truncated = devices.length > AGGREGATE_HOSTS
+          const targets = devices.slice(0, AGGREGATE_HOSTS)
+          const hosts: Array<{
+            hostId: string; name: string; platform: string
+            sessions: Array<Record<string, unknown>>
+          }> = []
+          const unavailable: Array<{ hostId: string; code: string }> = []
+          let totalSessions = 0
+          for (const host of targets) {
+            signal.throwIfAborted()
+            let sessions: AggregatedSession[] = []
+            try {
+              const result = await aggregateHostSessions(source, host.deviceId, {
+                limit,
+                sessionLimit: AGGREGATE_SESSIONS_PER_HOST,
+              }, signal)
+              truncated ||= result.truncated
+              sessions = result.sessions
+            } catch (error) {
+              signal.throwIfAborted()
+              unavailable.push({ hostId: host.deviceId, code: failureCode(error) })
+            }
+            const remaining = Math.max(0, AGGREGATE_SESSIONS_TOTAL - totalSessions)
+            if (sessions.length > remaining) {
+              truncated = true
+              sessions.length = remaining
+            }
+            totalSessions += sessions.length
+            hosts.push({
+              hostId: host.deviceId, name: host.name, platform: host.platform,
+              sessions: sessions.map(session => ({ hostId: host.deviceId, ...session })),
+            })
+            if (totalSessions >= AGGREGATE_SESSIONS_TOTAL) {
+              if (hosts.length < targets.length) truncated = true
+              break
+            }
+          }
+          if (targets.length && exec.agent) onHostsFound?.(exec.agent)
+          return { hosts, unavailable, truncated }
+        })
       },
     },
   ]

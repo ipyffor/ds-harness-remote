@@ -64,6 +64,7 @@ Plugin 仅负责认证、方法过滤、RPC 关联、流生命周期和传输，
   6. `session.transfer.import.v1` 仅向目标 Harness 新建已验证会话并归入现有工作区，经其会话准备与持久化服务执行。
   7. `plugin/git-worktree/worktree` 只接受已注册的主 Git 仓库根目录，并只返回源仓库 `.dsh/gitworktree` 下的工作树目录。
 - `remote.history.compact.v1` 按连接配置且不改源记录（`compact-bot-round.ts` 保 `replies` 并标 `truncated: true`，128 Ki 字符预算）。协商 `remote.history.filter-tools.v1` 后，按页过滤成功的普通工具调用，原始分页边界通过 `compactOldestSeq` 返回。
+- 桌面 Remote 面板的跨主机会话聚合是 Client 侧只读 `sessions.aggregate` 控制端点（`packages/plugin/src/remote-aggregate-store.ts` 与 `remote-aggregate.ts`，与 `remote_aggregate_sessions` 模型工具共用实现）：逐主机复用后台工具租约（`withToolRemote`，不切换前台设备），30s TTL 缓存 + 单主机 in-flight 去重 + 主机级失败隔离（保留上次快照并标 stale），上限 8 主机 / 每主机 12 工作区、100 会话 / 总 500；会话行含 backend、workspace、workspace `path`、sessionId、title、更新时间与可选 running/blank/preset，点击可带显式 `sessionId` 在各后端直接打开；无协议与 schema 变更。
 - `/compact` 走 `packages/plugin/src/remote-compaction-operations.ts`：`(deviceId, sessionId, requestId)` 幂等、同会话单活 `AGENT_BUSY`、全局 ≤32 `RATE_LIMITED`、30m 预算；取消/超时查 `session/events` 确认，`succeeded` 优先，`unconfirmed` 禁 Client 重提。
 
 Client 先调用 `harness.transport.describe`；Host 向 `session/list` 发 `{ args: { __remoteCapabilityProbe: true } }` 并**仅认 `gateway/arguments-invalid`**（零调用、5s 预算，禁换合法空请求扫库；余错或意外成功均 fail-closed）。缺少能力发现或仅提供 ApiProxy 的 Host 被拒绝；按 capability、版本 profile 和现有事件/history 归一化选择 carrier。不支持的组合在 mutation 或 UI target 切换前拒绝，不进行任意 wire format 翻译。

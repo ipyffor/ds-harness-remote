@@ -58,6 +58,10 @@ import {
 } from './session-history-cache.js'
 import { safeErrorCode } from './safe-error.js'
 import { RemoteSessionTools, type SessionToolOperation } from './remote-session-tools.js'
+import { AGGREGATE_HOSTS, type AggregateSessionSource } from './remote-aggregate.js'
+import {
+  RemoteAggregateStore, type AggregateHostView, type AggregateHostsResult, type AggregateQuery,
+} from './remote-aggregate-store.js'
 import type { AccountVerification, OAuthProvider } from './server-api.js'
 import { ClientServerApi } from './server-api.js'
 import type { TypertGatewayLike } from './typert-gateway-contract.js'
@@ -213,11 +217,67 @@ export class ClientModeRuntime {
     }
   }
   private readonly sessionTools = new RemoteSessionTools((hostId, signal, query) => this.withToolRemote(hostId, signal, query))
+  private readonly aggregateStore = new RemoteAggregateStore()
+  private readonly aggregateSource: AggregateSessionSource = {
+    discoverToolWorkspaces: (hostId, signal) => this.discoverToolWorkspaces(hostId, signal),
+    runSessionTool: (operation, input, signal) => this.runSessionTool(operation, input, signal),
+  }
 
   runSessionTool(operation: SessionToolOperation, args: unknown, signal: AbortSignal): Promise<unknown> {
     this.assertHostAuthorizationForDeviceDiscovery()
     if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
     return this.sessionTools.run(operation, args, signal)
+  }
+
+  /**
+   * Read-only session overview across Hosts for the Desktop Remote panel.
+   * Never changes the foreground device: every Host read uses the runtime's
+   * background tool leases, and one Host failing cannot fail the others.
+   */
+  async aggregateRemoteSessions(query: AggregateQuery = {}): Promise<AggregateHostsResult> {
+    const signal = AbortSignal.any([this.remoteLifetime.signal, AbortSignal.timeout(120_000)])
+    signal.throwIfAborted()
+    if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
+    this.assertHostAuthorizationForDeviceDiscovery()
+    const devices = await this.devices(signal)
+    const known = new Set(devices.map(device => device.deviceId))
+    const wanted = query.hostIds
+    if (wanted !== undefined) {
+      const missing = wanted.filter(hostId => !known.has(hostId))
+      if (missing.length > 0) throw new ClientModeError('INVALID_MESSAGE', 'One or more Hosts are unknown.')
+    }
+    const targets = devices.filter(device => wanted === undefined || wanted.includes(device.deviceId))
+    const online = targets.filter(device => device.online)
+    this.aggregateStore.markOffline(targets.filter(device => !device.online).map(device => device.deviceId))
+    const cached = new Map(this.aggregateStore.snapshot().map(snapshot => [snapshot.hostId, snapshot]))
+    const reads = new Map<string, AggregateHostView>()
+    const selected = online.slice(0, AGGREGATE_HOSTS)
+    const truncatedHosts = online.length > selected.length
+    await Promise.all(selected.map(async device => {
+      const snapshot = await this.aggregateStore.refresh(device.deviceId, this.aggregateSource, signal, {
+        force: query.refresh === true,
+      })
+      reads.set(device.deviceId, {
+        ...snapshot, name: device.name, platform: device.platform, online: device.online,
+      })
+    }))
+    signal.throwIfAborted()
+    const hosts: AggregateHostView[] = []
+    for (const device of targets) {
+      const read = reads.get(device.deviceId)
+      if (read !== undefined) { hosts.push(read); continue }
+      const snapshot = cached.get(device.deviceId)
+      hosts.push({
+        hostId: device.deviceId, name: device.name, platform: device.platform, online: device.online,
+        status: snapshot?.status ?? 'offline',
+        sessions: snapshot?.sessions ?? [],
+        truncated: snapshot?.truncated ?? false,
+        fetchedAt: snapshot?.fetchedAt ?? Date.now(),
+        stale: true,
+        ...(snapshot?.error === undefined ? {} : { error: snapshot.error }),
+      })
+    }
+    return { hosts, truncated: truncatedHosts || hosts.some(host => host.truncated) }
   }
 
   /**
@@ -501,6 +561,7 @@ export class ClientModeRuntime {
     this.control = new ClientControl({
       detailedStatus: (...args) => owner.detailedStatus(...args),
       devices: (...args) => owner.devices(...args),
+      aggregateRemoteSessions: (...args) => owner.aggregateRemoteSessions(...args),
       get server() { return owner.server },
       authorizeClientWithAccount: (...args) => owner.authorizeClientWithAccount(...args),
       startClientOAuthQrLogin: (...args) => owner.startClientOAuthQrLogin(...args),
@@ -1014,7 +1075,12 @@ export class ClientModeRuntime {
     }
   }
 
-  async openRemoteWorkspace(targetDeviceId: string, path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  async openRemoteWorkspace(
+    targetDeviceId: string,
+    path: string,
+    signal?: AbortSignal,
+    sessionId?: string,
+  ): Promise<Record<string, unknown>> {
     if (path.trim() === '') throw new ClientModeError('INVALID_MESSAGE', 'A remote working directory is required.')
     const remote = await this.ensureConnected(targetDeviceId, signal)
     this.assertRemoteCompatible(remote)
@@ -1030,7 +1096,11 @@ export class ClientModeRuntime {
     this.assertRemoteCurrent(remote, signal)
     this.selectRemoteTarget(remote)
     const workspaceId = workspaceRecordId(workspace.workspace)
-    this.pendingWorkspaceSelection = { targetDeviceId: remote.target.deviceId, workspaceId }
+    this.pendingWorkspaceSelection = {
+      targetDeviceId: remote.target.deviceId,
+      workspaceId,
+      ...(sessionId === undefined ? {} : { sessionId }),
+    }
     this.logger.info('Remote workspace opened', { targetDeviceId: shortId(remote.target.deviceId) })
     return { ...this.status(), workspace }
   }
@@ -1146,6 +1216,7 @@ export class ClientModeRuntime {
     workspaceId: string,
     signal?: AbortSignal,
     backend = 'cursor',
+    sessionId?: string,
   ): Promise<Record<string, unknown>> {
     const remote = await this.ensureConnected(targetDeviceId, signal)
     await this.refreshRemoteFeatures(remote)
@@ -1178,7 +1249,7 @@ export class ClientModeRuntime {
       await this.closeCursorVirtual()
       this.assertRemoteCurrent(remote, signal)
       const selectionKey = JSON.stringify([remote.target.deviceId, backend, workspace.workspaceId])
-      const rememberedSessionId = this.acpOpenedSessions.get(selectionKey)
+      const rememberedSessionId = sessionId ?? this.acpOpenedSessions.get(selectionKey)
       const preferredSessionId = rememberedSessionId === undefined
         ? await virtual.preferredSessionId()
         : await virtual.preferredSessionId(rememberedSessionId)

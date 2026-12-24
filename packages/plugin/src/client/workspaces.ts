@@ -14,6 +14,8 @@ import type { StatusFeed } from '../status-stream.js'
 import { compareVersions } from '../version-compare.js'
 import { deepSeekWorkspaceIcon, gptWorkspaceIcon } from './icons.js'
 import { pendingWorkspaceSelectionKey } from './navigation.js'
+import type { AggregatedSession } from '../remote-aggregate.js'
+import type { AggregateHostView, AggregateHostsResult } from '../remote-aggregate-store.js'
 import { connectedClientModeLabel, connectedProgress, isRemoteWebDefaultBrowserName, connectionErrorMessage, displayRemoteAccount, formatPlatform, messageOf, startupErrorMessage } from './presentation.js'
 import { settleLostUpgrade } from './plugin-upgrade.js'
 import { createRemoteProgressView, runConnectHostProgress } from './progress.js'
@@ -36,6 +38,9 @@ import type {
 } from './types.js'
 
 const hostedServerUrl = 'https://dsh.r2049.cn'
+/** Rows shown per Host before the panel relies on manual refresh. */
+const AGGREGATE_PANEL_ROWS = 20
+const BUILTIN_ACP_BACKENDS = new Set(['codex', 'cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes', 'kimi'])
 
 type DirectoryRequest = { kind: 'preview'; path: string } | { kind: 'browse' }
 
@@ -141,6 +146,10 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
     // The Host being connected right now: its row stays visible as a collapsed
     // summary so the progress panel below it is on screen without scrolling.
     const [connectingHost, setConnectingHost] = React.useState<RemoteDevice | undefined>(undefined)
+    const [aggregateHosts, setAggregateHosts] = React.useState<AggregateHostView[] | undefined>(undefined)
+    const [aggregateBusy, setAggregateBusy] = React.useState(false)
+    const [aggregateError, setAggregateError] = React.useState<string | undefined>(undefined)
+    const aggregateRun = React.useRef(0)
     const [workspaces, setWorkspaces] = React.useState<RemoteWorkspaceView[]>([])
     const [codexWorkspaces, setCodexWorkspaces] = React.useState<CodexWorkspaceView[]>([])
     const [cursorWorkspaces, setCursorWorkspaces] = React.useState<CursorWorkspaceView[]>([])
@@ -1027,6 +1036,26 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
       }
     }
 
+    const loadAggregate = async (refresh: boolean): Promise<void> => {
+      if (status?.host?.pairingHostOnly === true) return
+      const run = ++aggregateRun.current
+      setAggregateBusy(true)
+      setAggregateError(undefined)
+      try {
+        const result = await props.control<AggregateHostsResult>(
+          'sessions.aggregate',
+          refresh ? { refresh: true } : {},
+        )
+        if (aggregateRun.current !== run) return
+        setAggregateHosts(result.hosts)
+      } catch (reason) {
+        if (aggregateRun.current !== run) return
+        setAggregateError(messageOf(reason, t))
+      } finally {
+        if (aggregateRun.current === run) setAggregateBusy(false)
+      }
+    }
+
     const show = async (): Promise<void> => {
       setShowAllWorkspaces(false)
       setShowAllCodexWorkspaces(false)
@@ -1040,6 +1069,7 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
       setShowAllCopilotWorkspaces(false)
       setOpen(true)
       await refreshRemote()
+      await loadAggregate(false)
     }
 
     React.useEffect(() => props.subscribeOpen(() => { void show() }), [props.subscribeOpen, show])
@@ -1353,6 +1383,87 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
         setBusy(false)
       }
     }
+
+    const openAggregateSession = async (host: AggregateHostView, row: AggregatedSession): Promise<void> => {
+      setBusy(true)
+      setError(undefined)
+      try {
+        const nextStatus = row.backend === 'harness'
+          ? await props.control<RemoteStatus>('workspace.open', {
+            targetDeviceId: host.hostId, path: row.path, sessionId: row.sessionId,
+          })
+          : BUILTIN_ACP_BACKENDS.has(row.backend)
+            ? await props.control<RemoteStatus>(`${row.backend}.workspace.open`, {
+              targetDeviceId: host.hostId, workspaceId: row.workspaceId, sessionId: row.sessionId,
+            })
+            : await props.control<RemoteStatus>('acp.workspace.open', {
+              targetDeviceId: host.hostId, backend: row.backend, workspaceId: row.workspaceId, sessionId: row.sessionId,
+            })
+        setStatus(nextStatus)
+        if (nextStatus.workspaceSelection !== undefined) {
+          window.sessionStorage.setItem(pendingWorkspaceSelectionKey, JSON.stringify(nextStatus.workspaceSelection))
+        }
+        window.location.reload()
+      } catch (reason) {
+        setError(messageOf(reason, t))
+        setBusy(false)
+      }
+    }
+
+    const aggregateSection = React.createElement('section', {
+      className: 'dshRemoteAggregate', 'aria-label': t('allSessions'),
+    },
+      React.createElement('div', { className: 'dshRemoteSectionHeading' },
+        React.createElement('div', { className: 'dshRemoteSectionTitle' },
+          React.createElement('strong', null, t('allSessions'))),
+        React.createElement('button', {
+          type: 'button', className: 'dshRemoteAggregateRefresh',
+          disabled: aggregateBusy || busy,
+          title: t('refreshRemoteShort'), 'aria-label': t('refreshRemoteShort'),
+          onClick: () => void loadAggregate(true),
+        }, aggregateBusy
+          ? React.createElement('span', { className: 'dshRemoteLoginSpinner', 'aria-hidden': true })
+          : t('refreshRemoteShort'))),
+      React.createElement('small', { className: 'dshRemoteAggregateHint' }, t('aggregateSessionsHint')),
+      aggregateError === undefined ? null : React.createElement('p', {
+        role: 'alert', className: 'dshRemoteAggregateError',
+      }, aggregateError),
+      aggregateHosts === undefined
+        ? (aggregateBusy ? React.createElement('span', {
+          className: 'dshRemoteHostLoading', role: 'status', 'aria-label': t('checkingConnection'),
+        }, React.createElement('span', { className: 'dshRemoteLoginSpinner', 'aria-hidden': true })) : null)
+        : aggregateHosts.length === 0
+          ? React.createElement('p', { className: 'dshRemoteAggregateEmpty' }, t('noAggregateSessions'))
+          : React.createElement('div', { className: 'dshRemoteAggregateGroups' },
+            aggregateHosts.map(host => React.createElement('section', {
+              key: host.hostId, className: 'dshRemoteAggregateGroup', 'aria-label': host.name,
+            },
+              React.createElement('div', { className: 'dshRemoteAggregateHost' },
+                React.createElement('strong', null, host.name),
+                React.createElement('small', null, [
+                  host.online ? t('online') : t('offline'),
+                  host.online && host.stale ? t('aggregateStale') : undefined,
+                ].filter(Boolean).join(' · '))),
+              host.error === undefined ? null : React.createElement('small', {
+                className: 'dshRemoteAggregateError',
+              }, host.error),
+              host.sessions.length === 0
+                ? React.createElement('p', { className: 'dshRemoteAggregateEmpty' }, t('noSessions'))
+                : React.createElement('div', { className: 'dshRemoteAggregateList' },
+                  host.sessions.slice(0, AGGREGATE_PANEL_ROWS).map(row => React.createElement('button', {
+                    type: 'button', key: `${row.backend}:${row.sessionId}`,
+                    className: 'dshRemoteAggregateRow',
+                    disabled: busy || !host.online,
+                    title: row.title,
+                    onClick: () => void openAggregateSession(host, row),
+                  },
+                    React.createElement('span', { className: 'dshRemoteAggregateRowTitle' },
+                      row.title.trim() === '' ? row.sessionId : row.title),
+                    React.createElement('span', { className: 'dshRemoteAggregateRowMeta' }, [
+                      row.backend,
+                      new Date(row.updatedAt).toLocaleString(),
+                      row.running ? t('sessionRunning') : undefined,
+                    ].filter(Boolean).join(' · ')))))))))
 
     const reauth = status?.clientAuthRequired === true
     const remoteLabel = reauth ? t('clientSignInAgain') : status?.mode === 'remote'
@@ -1796,6 +1907,7 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
             needsAuthorization !== false ? null : qrSession !== undefined && busy
               ? React.createElement('div', { className: 'dshRemoteLoginContent' }, loginLoading(React, t('loginLoadingDevices')))
               : React.createElement(React.Fragment, null,
+              selectedHost === undefined ? aggregateSection : null,
               selectedHost === undefined ? React.createElement('section', { className: 'dshRemoteHosts', 'aria-label': t('chooseHost') },
                 status?.hostAuthorizationAvailable && status.host?.accountRequired
                   ? React.createElement('section', { className: 'dshRemoteHostAccount' },
