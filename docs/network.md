@@ -36,7 +36,7 @@ LAN -> P2P -> TURN -> Relay
                                +---------+
 ```
 
-Remote Server 负责账号授权、设备在线状态、连接协调、WebRTC signaling、短期 TURN credential 下发和 Relay 路由。本仓库另提供单账号最小 `apps/server`；完整多账号 Server、Remote Web 和 Admin 位于独立仓库。
+Remote Server 负责账号授权、设备在线状态、连接协调、WebRTC signaling、短期 TURN credential 下发和 Relay 路由。本仓库另提供最小多账号 `apps/server`（部署方引导账号、默认关闭的邀请码注册与账号间隔离）；完整账号管理、邀请码签发、Remote Web 和 Admin 不在本仓库范围。
 
 ### 按 Host 发现网关
 

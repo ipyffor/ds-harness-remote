@@ -86,7 +86,17 @@ GET /api/v1/auth/me
 Authorization: Bearer <accountToken>
 ```
 
-未注册用户需先在网页或插件 UI 中使用邀请码调用 `POST /api/v1/auth/register`。
+未注册账号可通过受控注册创建：
+
+```http
+GET /api/v1/auth/registration
+POST /api/v1/auth/register
+Content-Type: application/json
+
+{"account":"user@example.com","password":"新密码","inviteCode":"部署级邀请码"}
+```
+
+注册默认关闭，仅当自部署 Server 设置非空 `DSH_SERVER_REGISTRATION_CODE` 时开启；trim 后须为 12–256 字符，是部署级可复用邀请码，不是一次性码。`GET /api/v1/auth/registration` 返回 `{"enabled":boolean}`；`POST /api/v1/auth/register` 只接受上述严格 JSON，成功返回 HTTP 201 与登录相同的响应结构并设置安全 Cookie。账号为 `trim` + `lowercase` 后的邮箱（最多 254 字符），密码 12–1024 字符；注册未开启、邀请码错误、账号已存在或参数无效时均 fail-closed。账号间设备与配对相互隔离，`/auth/me` 与设备接口按当前会话账号判定；退出登录只撤销当前 Web 会话，不撤销设备令牌。
 
 ### 3.2 OAuth 与扫码登录
 
@@ -577,7 +587,9 @@ server changed       → NO_SERVER（切换到该 Server 独立的本地状态�
 
 ## 最小自部署 Server
 
-本仓库 `apps/server` 提供上述账号密码、设备注册/自有角色注册、刷新、设备详情、Control、WebRTC signaling/TURN credential 与 Relay API 子集。账号来自 `DSH_SERVER_ACCOUNT`，密码来自 `DSH_SERVER_PASSWORD`；WebRTC 的 STUN/TURN 由 `DSH_SERVER_STUN_URLS` / `DSH_SERVER_TURN_URLS` / `DSH_SERVER_TURN_SECRET` 配置，留空时保持 Relay-only。配置自定义 Server 地址后选择账号密码登录。运行方法见 [README](../apps/server/README.zh.md)。
+本仓库 `apps/server` 提供账号密码与受控注册、设备注册/自有角色注册、刷新、设备详情、Control、WebRTC signaling/TURN credential 与 Relay API 子集。部署方引导账号来自 `DSH_SERVER_ACCOUNT`，密码来自 `DSH_SERVER_PASSWORD`；设置 `DSH_SERVER_REGISTRATION_CODE` 可开启部署级可复用的邀请码注册，默认关闭。WebRTC 的 STUN/TURN 由 `DSH_SERVER_STUN_URLS` / `DSH_SERVER_TURN_URLS` / `DSH_SERVER_TURN_SECRET` 配置，留空时保持 Relay-only。
+
+每个账号的设备归属与配对相互隔离，同一 IP 的注册和登录均受限流。状态文件升级至 v3，升级前需停服并备份数据卷；`configuredAccount` 与 `DSH_SERVER_ACCOUNT` 不一致时 Server 启动失败且不改写文件。修改引导密码只更新该账号、撤销该账号设备令牌，并清除全部待处理配对（部署级配对密钥随之变化），其他账号不受影响。配置自定义 Server 地址后选择账号密码登录。运行方法见 [README](../apps/server/README.zh.md)。
 
 ## Device pairing v1
 

@@ -22,12 +22,12 @@ Division of roles: [`AGENTS.md`](../AGENTS.md) (and mobile guides [`packages/app
 | `packages/{protocol,crypto,p2p,webrtc,client-core}` & `packages/protocol/fixtures/` | Shared wire protocol schemas, Noise/crypto primitives, WebRTC transport, shared client core, and conformance vectors |
 | `packages/app-core`, `apps/android`, `apps/ios` | Shared React Native / Expo mobile application code (`packages/app-core`) plus Android and iOS app shells |
 | `apps/harmony` | Native HarmonyOS client (ArkTS + ArkWeb WebRTC), built outside the pnpm workspace |
-| `apps/server` | Minimal single-account self-hosted server (blind Noise/control relay, optional WebRTC/TURN, Docker/Compose) |
+| `apps/server` | Minimal multi-account self-hosted server (deployment bootstrap account, default-off invite-code registration, per-account isolation; blind Noise/control relay, optional WebRTC/TURN, Docker/Compose) |
 | `apps/browser` | Chrome/Edge MV3 launcher extension |
 
 ### Out of scope
 
-- Multi-account servers, Remote Web session UIs, Admin frontends/backends, databases/migrations/queues, and Kubernetes/Terraform setups are out of scope for this repository. [`docs/server.md`](../docs/server.md) documents the full hosted service design for protocol reference and does not represent implemented features of `apps/server`.
+- Full account management, invite-code issuance APIs, Remote Web session UIs, Admin frontends/backends, databases/migrations/queues, and Kubernetes/Terraform setups are out of scope for this repository. `apps/server` multi-account support is limited to the deployment bootstrap account and default-off invite-code registration. [`docs/server.md`](../docs/server.md) documents the full hosted service design for protocol reference and does not represent implemented features of `apps/server`.
 
 ## Prerequisites and quick start
 

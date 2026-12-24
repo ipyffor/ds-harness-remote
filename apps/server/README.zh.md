@@ -2,27 +2,35 @@
 
 [English](README.md) · **中文**
 
-单账号 Remote Server，支持 WebRTC（LAN / P2P / TURN）与端到端加密 Relay，环境变量配置账号密码，Web 提供首页、登录和设备状态页。Server 不包含在 Host 插件 bundle 中，需要单独部署。
+多账号 Remote Server，支持 WebRTC（LAN / P2P / TURN）与端到端加密 Relay。部署方通过环境变量配置引导账号，并可选开启邀请码注册以创建相互隔离的 Web 账号。Web 提供首页、登录与注册入口和设备状态页。Server 不包含在 Host 插件 bundle 中，需要单独部署。
 
 当前版本定位为继续维护的最小自部署 Server。完整 Server Web 的产品形态仍在调整，暂不承诺在本仓库开源当前或未来的完整站点。
 
 ## 自部署页面
 
-首页地址是 `/`，点击“开始使用”进入登录页；登录成功后进入 `/app/remote` 设备列表。Host 和客户端都填写同一个 Server 地址，并使用相同的账号密码登录。设备凭据由 Server 保存，Web 登录会话使用 HttpOnly Cookie。
+首页地址是 `/`，点击“开始使用”进入登录页；登录成功后进入 `/app/remote` 设备列表。开启注册后，登录页提供注册入口，填写邮箱、密码与邀请码。Host 和客户端都填写同一个 Server 地址，并登录目标账号。各账号相互隔离：`/api/v1/auth/me`、设备列表与设备操作均以当前登录会话的账号为准，而不使用全局配置。设备凭据由 Server 保存，Web 登录会话使用 HttpOnly Cookie。退出登录只撤销当前 Web 会话，不影响该账号或其他账号的设备令牌。
 
-设备列表可改动设备名称，也可撤销不再使用的设备（`DELETE /api/v1/account/devices/:id`，需 Web 登录会话）。撤销后该设备立即从列表消失、原有 access/refresh 凭据全部失效，设备记录保留为已撤销状态（同一 `deviceId` 不能再用原密钥或新密钥重新登记）；设备侧收到 `DEVICE_REVOKED` 后会清除本地凭据，重新登录即轮换新身份重新登记。
+设备列表只显示当前登录账号的设备，可改动设备名称，也可撤销不再使用的设备（`DELETE /api/v1/account/devices/:id`，需 Web 登录会话）。撤销后该设备立即从列表消失、原有 access/refresh 凭据全部失效，设备记录保留为已撤销状态（同一 `deviceId` 不能再用原密钥或新密钥重新登记）；设备侧收到 `DEVICE_REVOKED` 后会清除本地凭据，重新登录即轮换新身份重新登记。
 
 ## 扫码配对与升级
 
 [扫码配对](../../docs/device-pairing-v1.md)默认开启。需要关闭时在 `.env` 中设置 `DSH_SERVER_DEVICE_PAIRING_ENABLED=0` 并重新创建容器。关闭后会清除配对恢复记录，已授权设备仍需单独解绑。
 
-每个实例只有一个 Web 登录账号（`DSH_SERVER_ACCOUNT`），可以配对多台设备。扫码时，Host 和手机至少有一台已在该账号下登记且未被撤销。如果两台都是新设备，请先在任一端登录该账号并登记设备，再扫码。每次确认只授权本次配对的两台设备。单独解绑后须重新扫码确认，普通登录不会恢复关系。
+每个实例支持多个相互隔离的 Web 账号，每个账号可配对多台设备。扫码时，Host 和手机至少一端须已登记在同一账号下且未被撤销；仅当两端均未登记时，领取验证码返回 HTTP 403 `PAIRING_REQUIRED`。如果两台都是新设备，请先登录该账号并登记任一端，再扫码。每次确认只授权本次配对的两台设备。单独解绑后须重新扫码确认，普通登录不会恢复关系。
 
-自部署 Server 不再创建独立的 `device_only` 账号。升级后保留这类旧设备的身份记录，但旧凭据不能继续使用，设备也不会自动转入部署者账号。
+自部署 Server 不再创建独立的 `device_only` 账号。升级后保留这类旧设备的身份记录，但旧凭据不能继续使用，设备也不会自动转入普通账号。
 
-**升级前停服并备份数据卷。** 首次启动自动将状态文件升级至 v2，旧版 Server 无法读取。回滚需停服并恢复升级前备份。不要手工修改版本号。恢复备份会还原当时的授权和撤销状态。
+**升级前停服并备份数据卷。** 启动时，若引导账号与密码未变，会将 v1/v2 状态文件自动升级至 v3；设备、membership、refresh token 与可恢复的配对记录保持有效，旧记录会补全明确的归属账号。旧版 Server 无法读取 v3，也不得改写它。回滚需停服并恢复升级前备份，恢复会还原当时的授权和撤销状态。不要手工修改版本号。若持久化的 `configuredAccount` 与 `DSH_SERVER_ACCOUNT` 不一致，Server 启动失败且不修改该文件。
 
-单进程 Server 将短期配对记录加密保存在状态文件中，密钥由配置密码独立派生。保持账号和密码不变时，重启后可在原有期限内继续配对或取回同一份凭据。换密码会清除恢复记录并使原设备令牌失效。
+单进程 Server 将短期配对记录加密保存在状态文件中，密钥由部署级材料 `DSH_SERVER_ACCOUNT`、`DSH_SERVER_PASSWORD` 与持久化的 pairing salt 派生，不来自单个账号的密码。保持引导账号和密码不变时，重启后可在原有期限内继续配对或取回同一份凭据。修改引导密码只更新该账号的校验值、撤销该账号的设备令牌，并清除全部待处理的配对恢复记录（因为部署级密钥随之改变）；其他已注册账号及其设备令牌不受影响。该密钥只保护配对状态存储；账号隔离由明确的设备归属与 membership 保证。
+
+## 受控注册
+
+`DSH_SERVER_ACCOUNT` 与 `DSH_SERVER_PASSWORD` 定义部署方控制的引导账号，沿用原有校验。注册默认关闭。设置 `DSH_SERVER_REGISTRATION_CODE` 即可开启；trim 后须为 12–256 字符。这是部署级、可复用的邀请码，不是一次性码；不会持久化、不会在 Web UI 展示，也不会写入日志。
+
+`GET /api/v1/auth/registration` 返回 `{"enabled": boolean}`，供最小 Web 页面判断是否展示注册入口。`POST /api/v1/auth/register` 仅接受严格 JSON `{"account", "password", "inviteCode"}`。账号为 `trim` + `lowercase` 规范化后的邮箱（最多 254 字符）；密码为 12–1024 字符，仅保存按账号随机加盐的 scrypt 校验值。注册成功返回 HTTP 201，响应字段与登录相同：`{"token", "account", "expiresAt", "profile", "isAdmin": false}`，并设置现有安全 Cookie。
+
+注册未开启、邀请码错误、账号已存在、邮箱或密码无效、JSON 含多余或重复字段时均 fail-closed。注册与登录按 IP 限流。登录对未知账号与错误密码返回相同错误，不暴露账号是否存在。账号总数上限为 1024（含引导账号）。邀请码、密码与 token 不写入日志。
 
 ## 刷新响应丢失恢复
 
@@ -66,7 +74,7 @@ ghcr.io/liguobao/ds-harness-remote/server:latest
 ```bash
 cd apps/server
 cp .env.example .env
-# 编辑 .env，设置账号、密码和访问地址
+# 编辑 .env，设置引导账号、密码和访问地址（可选设置注册邀请码）
 docker compose pull server
 docker compose up -d --no-build server
 ```
@@ -111,19 +119,20 @@ pnpm --filter @ds-harness-remote/server build
 cp apps/server/.env.example apps/server/.env
 ```
 
-编辑 `apps/server/.env`，设置账号和至少 12 字符的密码，然后启动：
+编辑 `apps/server/.env`，设置引导账号和至少 12 字符的密码，可选设置 `DSH_SERVER_REGISTRATION_CODE`，然后启动：
 
 ```bash
 cd apps/server
 node --env-file=.env dist/main.js
 ```
 
-打开 <http://localhost:8080>。Host 和客户端填写同一 Server 地址，使用同一账号密码登录。建议账号使用邮箱格式，以兼容现有客户端。
+打开 <http://localhost:8080>。Host 和客户端填写同一 Server 地址，使用同一账号密码登录。建议账号使用邮箱格式，以兼容现有客户端。未设置 `DSH_SERVER_REGISTRATION_CODE` 时注册关闭。
 
 | 环境变量 | 用途 / 默认值 |
 | --- | --- |
-| `DSH_SERVER_ACCOUNT` | 必填，登录账号 |
-| `DSH_SERVER_PASSWORD` | 必填，至少 12 字符 |
+| `DSH_SERVER_ACCOUNT` | 必填，引导 Web 登录账号 |
+| `DSH_SERVER_PASSWORD` | 必填，引导账号密码，至少 12 字符 |
+| `DSH_SERVER_REGISTRATION_CODE` | 可选，用于注册更多账号的部署级邀请码。留空（默认）关闭注册；trim 后须为 12–256 字符。可重复使用，不是一次性码，且不会持久化。 |
 | `DSH_SERVER_PUBLIC_URL` | 浏览器访问地址，默认 `http://localhost:8080` |
 | `DSH_SERVER_HOST` | 监听/端口映射地址，默认 `127.0.0.1`；局域网设为 `0.0.0.0` |
 | `DSH_SERVER_PORT` | 默认 `8080` |
@@ -181,8 +190,8 @@ DSH_SERVER_TRUSTED_PROXY_IPS=172.18.0.2,2001:db8::2
 
 ## 功能
 
-- 支持设备注册、凭据刷新、设备发现、Control、WebRTC LAN/P2P/TURN 协调与端到端加密 Relay。
-- 单进程运行；持久化保存 `data` 目录。重启后设备凭据保留，Web 需重新登录；修改密码后设备需重新授权。
+- 支持多个相互隔离的 Web 账号及可选邀请码注册，并提供设备注册、凭据刷新、设备发现、Control、WebRTC LAN/P2P/TURN 协调与端到端加密 Relay。
+- 单进程运行；持久化保存 v3 状态。重启后设备凭据保留，Web 需重新登录；修改引导账号密码只会要求该账号的设备重新授权，并清除待处理配对。
 
 验证：`pnpm --filter @ds-harness-remote/server test`。真实跨机与长期连接仍待回归。UI 复用来源见 [web/UPSTREAM.md](web/UPSTREAM.md)。
 
@@ -192,9 +201,9 @@ DSH_SERVER_TRUSTED_PROXY_IPS=172.18.0.2,2001:db8::2
 
 暂不考虑。Server Web 的产品形态我还在调整，后续会按实际思路继续演进；当前仓库只承诺维护上面介绍的最小自部署版本。
 
-### 为什么没有多账号、完整 membership 和 Remote Web？
+### 为什么没有 Admin、账号管理和 Remote Web？
 
-这些能力本身实现门槛不高，但不同用户会有不同的场景和取舍，建议按自己的需求修改。Remote Web 稳定后，未来也可能加入当前 Server；目前没有固定时间表。
+自部署 Server 支持多个相互隔离的 Web 账号，以便按账号隔离设备与配对。账号管理（列出、重命名、删除或找回账号）、邀请码签发 API、Admin UI 与 Remote Web 会话 UI 不在范围内。Remote Web 稳定后，未来也可能加入当前 Server；目前没有固定时间表。
 
 ## 发布 Tag 检查
 

@@ -80,17 +80,30 @@ it('rechecks the configured owner when confirming an outstanding claim', async (
     if (reason === 'PAIRING_DEVICE_CONFLICT') {
       await store.revoke(id)
     } else {
+      if (reason === 'PAIRING_ACCOUNT_CONFLICT') {
+        // Claim succeeds while both sides are unowned/new; after an intervening
+        // registration the confirm path must recheck the explicit owners.
+        await store.createAccount('other@example.com', password)
+        await store.register(mobile.descriptor, { ownerAccount: 'other@example.com' })
+      }
       await service.close()
       await store.flush()
       const state = JSON.parse(readFileSync(file, 'utf8'))
       if (reason === 'PAIRING_REQUIRED') delete state.devices[id]
-      else state.devices[id].ownerAccount = 'other@example.com'
       writeFileSync(file, JSON.stringify(state))
       start()
     }
     expect(await pair.confirm(verificationCode)).toMatchObject({ state: 'failed', failureReason: reason, credentials: null })
     expect(pair.membership()).toBeUndefined()
-    expect(store.getRaw(mobile.descriptor.deviceId)).toBeUndefined()
+    if (reason === 'PAIRING_ACCOUNT_CONFLICT') {
+      // The mobile was already registered to the other account before confirm;
+      // the failed pairing must not move or duplicate it under the host owner.
+      expect(store.getRaw(mobile.descriptor.deviceId)).toMatchObject({
+        ownerAccount: 'other@example.com', accountKind: 'standard',
+      })
+    } else {
+      expect(store.getRaw(mobile.descriptor.deviceId)).toBeUndefined()
+    }
     await restart()
     expect(pair.status()).toMatchObject({ state: 'failed', failureReason: reason, credentials: null })
   } })))
@@ -230,10 +243,24 @@ it('migrates v1, paginates automatic memberships and preserves revocations throu
     .toEqual([a.descriptor.deviceId, b.descriptor.deviceId].sort())
   await store.revokeMembership(id, a.descriptor.deviceId)
   await store.revokeMembership(id, b.descriptor.deviceId)
-  const legacy = JSON.parse(readFileSync(file, 'utf8'))
-  writeFileSync(file, JSON.stringify({ ...legacy, version: 1 }))
+  const current = JSON.parse(readFileSync(file, 'utf8'))
+  const configured = current.accounts[current.configuredAccount]
+  const legacy = {
+    version: 1,
+    account: current.configuredAccount,
+    salt: configured.salt,
+    verifier: configured.verifier,
+    devices: Object.fromEntries(Object.entries(current.devices).map(([deviceId, device]) => {
+      const { ownerAccount: _owner, accountKind: _kind, ...legacy } = device as Record<string, unknown>
+      return [deviceId, legacy]
+    })),
+    tokens: current.tokens,
+    memberships: current.memberships,
+    pairings: current.pairings,
+  }
+  writeFileSync(file, JSON.stringify(legacy))
   await restart()
-  expect(JSON.parse(readFileSync(file, 'utf8')).version).toBe(2)
+  expect(JSON.parse(readFileSync(file, 'utf8')).version).toBe(3)
   await store.register(a.descriptor)
   await store.register(client.descriptor)
   await restart()

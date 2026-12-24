@@ -73,4 +73,4 @@
 - [ ] DSH-Go 按[手机接入要求](device-pairing-v1.md#手机客户端接入)实现 Dart proof vectors、扫码、凭据与 Android E2E。模拟 Node 手机不能代替真机；本地 UI 不证明抵抗 OS 自动化的真人在场。
 - [ ] 继续拆分 Plugin 工作区选择/OAuth 与 Android composer，先明确取消和状态归属。
 
-完整多账号 Server、Remote Web 与 Admin runtime 不在本仓库实现。安全测试优先覆盖协议、身份、授权、隔离、事件与恢复；普通文案和辅助说明不新增镜像实现的测试。
+完整账号管理、邀请码签发、Remote Web 与 Admin runtime 不在本仓库实现。安全测试优先覆盖协议、身份、授权、隔离、事件与恢复；普通文案和辅助说明不新增镜像实现的测试。

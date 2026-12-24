@@ -8,7 +8,7 @@
 | [插件安装](installation.zh.md)（[English](installation.md)） | profile、在线更新、CLI、Linux 服务与卸载 |
 | [TUI 组合包](../packages/tui/README.md) | 终端 profile 的 Remote Host 与账号入口 |
 | [版本兼容](compatibility.zh.md)（[English](compatibility.md)） | 当前基线、旧 Host 边界与平台限制 |
-| [最小自部署 Server](../apps/server/README.zh.md) | 单账号 Server 的配置、Docker 和运行方式 |
+| [最小自部署 Server](../apps/server/README.zh.md) | 最小多账号 Server 的配置、Docker 和运行方式（引导账号 + 默认关闭的邀请码注册） |
 | [HarmonyOS 客户端](harmony-client.md) | 原生客户端构建、签名、安全边界与验证 |
 | [iOS 构建与发布](ios-build-and-release.md)（[Xcode Cloud](ios-xcode-cloud.md)） | iOS 原生目录生成、CI 无签名校验与 Xcode Cloud 签名分发 |
 | [Remote Tools](remote-tools.md) | 本地 Harness 会话的远程工具注入开关 |
@@ -45,4 +45,4 @@
 - 协议变化同步 `protocol.md`、共享 schema 与消费端，不另建重复契约。
 - 临时验收、发布评审、机器地址、日志、截图、单次构建的产物哈希及性能采样不放进长期文档目录。需要复现的操作保留在测试或工具 README，现场结果放 Issue/PR 或本地忽略目录。
 
-本仓库提供 Plugin、移动端、Browser Launcher、共享包和单账号自部署 Server。完整多账号 Server、Remote Web 会话 UI 与 Admin 在独立仓库维护。
+本仓库提供 Plugin、移动端、Browser Launcher、共享包和最小多账号自部署 Server（部署方引导账号、默认关闭的邀请码注册与账号间隔离）。完整账号管理、邀请码签发、Remote Web 会话 UI 与 Admin 仍不在本仓库范围；[完整 Server 设计](server.md)仅代表独立站点的完整形态。

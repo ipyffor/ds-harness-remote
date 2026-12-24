@@ -22,12 +22,12 @@
 | `packages/{protocol,crypto,p2p,webrtc,client-core}` 与 `packages/protocol/fixtures/` | 共享线协议 schema、Noise 加密、WebRTC 传输、客户端核心与一致性测试向量 |
 | `packages/app-core`、`apps/android`、`apps/ios` | Android 与 iOS 共用的 React Native / Expo 应用核心（`packages/app-core`）及双端原生壳工程 |
 | `apps/harmony` | HarmonyOS 原生客户端（ArkTS + ArkWeb WebRTC），独立于 pnpm workspace 构建 |
-| `apps/server` | 单账号最小自部署 Server（Noise/Control 盲转发、可选 WebRTC/TURN、密文 Relay 与 Docker/Compose） |
+| `apps/server` | 多账号最小自部署 Server（部署方引导账号、默认关闭的邀请码注册、账号间设备与配对隔离；Noise/Control 盲转发、可选 WebRTC/TURN、密文 Relay 与 Docker/Compose） |
 | `apps/browser` | Chrome/Edge MV3 启动器扩展 |
 
 ### 明确不在本仓库范围内
 
-- 本仓库**不包含**多账号 Server、Remote Web 会话 UI、Admin 前后端、数据库/迁移/队列以及 Kubernetes/Terraform 配置。[`docs/server.md`](server.md) 仅用于记录完整站点的协议与接口设计，不代表 `apps/server` 已实现其中全部能力。
+- 本仓库**不包含** Remote Web 会话 UI、Admin 前后端、账号管理/邀请码签发接口、数据库/迁移/队列以及 Kubernetes/Terraform 配置。`apps/server` 的多账号支持仅限部署方引导账号与默认关闭的邀请码注册。[`docs/server.md`](server.md) 仅用于记录完整站点的协议与接口设计，不代表 `apps/server` 已实现其中全部能力。
 
 ## 环境要求与快速开始
 

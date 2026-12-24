@@ -2,27 +2,35 @@
 
 **English** · [中文](README.zh.md)
 
-A single-account Remote Server with WebRTC (LAN / P2P / TURN) and end-to-end encrypted Relay, configured through environment variables. Its Web UI includes a landing page, sign-in, and device status page. The Server is deployed separately from the Host plugin bundle.
+A multi-account Remote Server with WebRTC (LAN / P2P / TURN) and end-to-end encrypted Relay, configured through environment variables. A deployment-controlled bootstrap account comes from the environment, and optional invite-code registration allows additional isolated Web accounts. Its Web UI includes a landing page, sign-in and registration, and a per-account device status page. The Server is deployed separately from the Host plugin bundle.
 
 This remains a small self-hosted Server that we intend to maintain. The product shape of the full Server Web is still evolving, so this repository does not promise to open source the current or future full site.
 
 ## Self-hosted Web flow
 
-The `/` landing page links to `/app/login`; a successful sign-in continues to `/app/remote`. Point both Host and Client at the same Server URL and use the same account and password. Device credentials are persisted by the Server, while Web sessions use an HttpOnly cookie.
+The `/` landing page links to `/app/login`; a successful sign-in continues to `/app/remote`. When registration is enabled, the login page offers a registration switch with email, password, and invite code fields. Point both Host and Client at the same Server URL and sign in to the intended account. Each account is isolated: `/api/v1/auth/me`, device lists, and device operations use the signed-in session's account rather than global configuration. Device credentials are persisted by the Server, while Web sessions use an HttpOnly cookie. Signing out revokes only the current Web session, not device tokens of that or any other account.
 
-The device list lets you rename a device and revoke ones you no longer use (`DELETE /api/v1/account/devices/:id`, requires a Web session). A revoked device disappears from the list immediately and all of its access/refresh credentials stop working; the record is kept as a revoked tombstone, so the same `deviceId` cannot register again with either the original or a new key. The device itself clears its local credentials on `DEVICE_REVOKED` and registers a rotated identity the next time you sign in.
+The device list shows only the signed-in account's devices and lets you rename a device and revoke ones you no longer use (`DELETE /api/v1/account/devices/:id`, requires a Web session). A revoked device disappears from the list immediately and all of its access/refresh credentials stop working; the record is kept as a revoked tombstone, so the same `deviceId` cannot register again with either the original or a new key. The device itself clears its local credentials on `DEVICE_REVOKED` and registers a rotated identity the next time you sign in.
 
 ## QR pairing and upgrades
 
 [QR pairing](../../docs/device-pairing-v1.md) is enabled by default. Set `DSH_SERVER_DEVICE_PAIRING_ENABLED=0` in `.env` and recreate the container to disable it. This clears pairing recovery records. Revoke existing relationships separately.
 
-Each instance has one Web login (`DSH_SERVER_ACCOUNT`) and supports multiple paired devices. Either the Host or the phone must already have an active registration under that account. If both devices are new, sign in and register either one before scanning. Each confirmation authorizes only that pair. Restoring a revoked relationship requires explicit pairing again.
+Each instance supports multiple isolated Web accounts and multiple paired devices per account. At least one of the Host and the phone must already have an active registration under the account and remain unrevoked; only when neither endpoint is registered does claiming the pairing return HTTP 403 `PAIRING_REQUIRED`. If both devices are new, sign in to that account and register either one before scanning. Each confirmation authorizes only that pair. Restoring a revoked relationship requires explicit pairing again.
 
-The self-hosted Server no longer creates independent `device_only` accounts. Upgrades retain their device identities but reject their credentials and never transfer the devices to the configured account.
+The self-hosted Server no longer creates independent `device_only` accounts. Upgrades retain their device identities but reject their credentials and never transfer the devices to a regular account.
 
-**Stop the Server and back up the data volume before upgrading.** Startup migrates the state file to v2. Older builds reject it. To roll back, stop the Server and restore the backup, including its original authorization and revocation state. Never edit the version number manually.
+**Stop the Server and back up the data volume before upgrading.** Startup migrates a v1/v2 state file to v3 when the bootstrap account and password are unchanged. Devices, memberships, refresh tokens, and recoverable pairings remain valid, and existing records receive an explicit owner. Older builds reject v3 and must not rewrite it. To roll back, stop the Server and restore the backup, including its original authorization and revocation state. Never edit the version number manually. If the persisted configured account differs from `DSH_SERVER_ACCOUNT`, the Server fails at startup and leaves the file unchanged.
 
-The single-process Server encrypts short-lived pairing records with a key derived separately from the configured password. Restarting with unchanged credentials preserves the original deadlines and token pairs. Changing the password clears recovery records and invalidates device tokens.
+The single-process Server encrypts short-lived pairing records with a deployment-level key derived from `DSH_SERVER_ACCOUNT`, `DSH_SERVER_PASSWORD`, and the persisted pairing salt, not from individual account passwords. Restarting with unchanged bootstrap credentials preserves the original deadlines and token pairs. Changing the bootstrap password updates only that account's verifier, revokes only its device tokens, and clears all pending pairing recovery records because the deployment-level key changes; other registered accounts and their device tokens are unaffected. The key protects only pairing state storage; account isolation is enforced by explicit device ownership and membership.
+
+## Controlled registration
+
+`DSH_SERVER_ACCOUNT` and `DSH_SERVER_PASSWORD` define the deployment-controlled bootstrap account with the existing validation. Registration is off by default. Set `DSH_SERVER_REGISTRATION_CODE` to enable it; the trimmed value must be 12-256 characters. It is a deployment-level, reusable invite code, not a one-time code, and it is not persisted, exposed in the Web UI, or written to logs.
+
+`GET /api/v1/auth/registration` returns `{"enabled": boolean}` so the minimal Web page can decide whether to show the registration entry. `POST /api/v1/auth/register` accepts strict JSON `{"account", "password", "inviteCode"}`. Accounts are emails normalized with `trim` and `lowercase` (at most 254 characters); passwords are 12-1024 characters and stored only as per-account salted scrypt verifiers. A successful registration returns HTTP 201 with the same `{"token", "account", "expiresAt", "profile", "isAdmin": false}` shape as login and sets the existing secure cookie.
+
+Requests fail closed when registration is disabled, the invite code is wrong, the account already exists, the email or password is invalid, or the JSON has extra or duplicate fields. Registration and login are rate-limited per IP. Login returns the same error for an unknown account and a wrong password, so responses do not enumerate accounts. The total account limit is 1024 including the bootstrap account. Invite codes, passwords, and tokens are never written to logs.
 
 ## Refresh response recovery
 
@@ -61,7 +69,7 @@ ghcr.io/liguobao/ds-harness-remote/server:latest
 ```bash
 cd apps/server
 cp .env.example .env
-# Edit .env: set your account, password, and public URL
+# Edit .env: set your bootstrap account, password, and public URL (optionally the registration code)
 docker compose pull server
 docker compose up -d --no-build server
 ```
@@ -106,19 +114,20 @@ pnpm --filter @ds-harness-remote/server build
 cp apps/server/.env.example apps/server/.env
 ```
 
-Edit `apps/server/.env` with your account and a password of at least 12 characters, then start:
+Edit `apps/server/.env` with your bootstrap account and a password of at least 12 characters, optionally set `DSH_SERVER_REGISTRATION_CODE`, then start:
 
 ```bash
 cd apps/server
 node --env-file=.env dist/main.js
 ```
 
-Open <http://localhost:8080>. Set the same Server URL on your Host and Client, then sign in with the same account. Use an email address as the account name for compatibility with existing clients.
+Open <http://localhost:8080>. Set the same Server URL on your Host and Client, then sign in with the same account. Use an email address as the account name for compatibility with existing clients. Registration is disabled unless you set `DSH_SERVER_REGISTRATION_CODE`.
 
 | Variable | Purpose / default |
 | --- | --- |
-| `DSH_SERVER_ACCOUNT` | Required login account |
-| `DSH_SERVER_PASSWORD` | Required; at least 12 characters |
+| `DSH_SERVER_ACCOUNT` | Required bootstrap Web login account |
+| `DSH_SERVER_PASSWORD` | Required bootstrap password; at least 12 characters |
+| `DSH_SERVER_REGISTRATION_CODE` | Optional deployment-level invite code for additional account registration. Empty/unset (default) disables registration; the trimmed value must be 12-256 characters. Reusable, not one-time, and never persisted. |
 | `DSH_SERVER_PUBLIC_URL` | Browser-facing URL; default `http://localhost:8080` |
 | `DSH_SERVER_HOST` | Listen / port-binding address; default `127.0.0.1`, use `0.0.0.0` for LAN access |
 | `DSH_SERVER_PORT` | Default `8080` |
@@ -176,8 +185,8 @@ Apply the change with `docker compose up -d --force-recreate server`; `docker co
 
 ## Features
 
-- Device registration, credential refresh, device discovery, Control, WebRTC LAN/P2P/TURN coordination, and end-to-end encrypted Relay.
-- Single-process operation with persistent data. Device credentials survive restarts; Web users sign in again. Changing the password requires devices to reauthorize.
+- Multiple isolated Web accounts with optional invite-code registration, device registration, credential refresh, device discovery, Control, WebRTC LAN/P2P/TURN coordination, and end-to-end encrypted Relay.
+- Single-process operation with persistent v3 state. Device credentials survive restarts; Web users sign in again. Changing the bootstrap password requires only that account's devices to reauthorize and clears pending pairings.
 
 Tests: `pnpm --filter @ds-harness-remote/server test`. Cross-machine and long-running validation remain pending. UI sources: [web/UPSTREAM.md](web/UPSTREAM.md).
 
@@ -187,9 +196,9 @@ Tests: `pnpm --filter @ds-harness-remote/server test`. Cross-machine and long-ru
 
 Not for now. The product shape of Server Web is still being worked out and will continue to evolve with that direction. This repository only promises to maintain the small self-hosted version described above.
 
-### Why are multi-account support, full membership, and Remote Web not included?
+### Why are Admin, account management, and Remote Web not included?
 
-These capabilities are not especially difficult to build, but users have different scenarios and trade-offs, so it is reasonable to adapt them to your own needs. Remote Web may be added to this Server after it becomes stable; there is no fixed schedule.
+The self-hosted Server supports multiple isolated Web accounts so devices and pairing can be separated by account. Account management (listing, renaming, deleting, or recovering accounts), invite-code issuance APIs, Admin UIs, and Remote Web session UI are out of scope. Remote Web may be added to this Server after it becomes stable; there is no fixed schedule.
 
 ## Release Tag checks
 

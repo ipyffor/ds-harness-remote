@@ -58,7 +58,11 @@ it('keeps revoke, registration, account and device boundaries on recoverable tok
         expect(s.authenticate(replacement.accessToken).descriptor.deviceId).toBe(d.deviceId)
       }
       if (kind === 'password') s = new Store(path, account, 'changed-password')
-      if (kind === 'account') s = new Store(path, 'different@example.com', password)
+      if (kind === 'account') {
+        expect(() => new Store(path, 'different@example.com', password))
+          .toThrow('Configured account does not match persisted store state.')
+        return
+      }
       const target = kind === 'other-device' ? other.deviceId : d.deviceId
       const token = kind === 'invalid-token' ? secret() : old.refreshToken
       await expect(s.refresh(target, token)).rejects.toThrow()

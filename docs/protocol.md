@@ -5,7 +5,7 @@
 
 状态：维护中的 v1 线协议；实现支持通过 capability 协商，不以文档示例或软件版本推断
 协议版本：`1`
-实现状态：**当前仓库实现 Client/Plugin 侧协议与最小单账号 Server（可配置 WebRTC / TURN 和加密 Relay）；完整 Server 由独立项目实现**
+实现状态：**当前仓库实现 Client/Plugin 侧协议与最小多账号 Server（引导账号、默认关闭的邀请码注册与账号间隔离，可配置 WebRTC / TURN 和加密 Relay）；完整账号管理、邀请码签发、Remote Web 与 Admin 仍由独立项目维护**
 
 ### Claude ACP Host 实验性接入（Issue #125）
 
@@ -21,7 +21,7 @@
 - Plugin 的官方 Typert / Session V3 tunnel、加密、重连和 capability 行为
 - Android / iOS 共享 Client、HarmonyOS 原生 Client、Browser Launcher 和协议互操作向量
 
-`apps/server` 实现本文的单账号注册/刷新、设备发现、Control、WebRTC signaling/TURN credential 与 Relay 子集；范围见 [最小 Server](../apps/server/README.md)。其余多账号、主机匹配码、Browser 授权、独立 Relay attach/resume 与 Admin 能力仍属于独立 Server，不得把未实现的能力声明为可用。
+`apps/server` 实现本文的账号注册/登录与受控注册（默认关闭的邀请码）、刷新、设备发现、Control、WebRTC signaling/TURN credential 与 Relay 子集；范围见 [最小 Server](../apps/server/README.md)。主机匹配码、Browser 授权、独立 Relay attach/resume、账号管理、邀请码签发与 Admin 能力仍属于独立 Server，不得把未实现的能力声明为可用。
 
 任何与本文不一致的示例代码都视为未完成实现，不能反向修改协议语义。退役的 Android 自定义业务 RPC 不兼容；破坏现有线协议兼容性的变更必须提升协议版本。
 
@@ -2473,7 +2473,7 @@ This adds no new wire format or capability and requires an updated Host plugin.
 ## Optional WebRTC control recovery
 
 The additive `transport.webrtc.resume.v1` contract is specified in
-[WebRTC control recovery](design/control-recovery.md). After Noise authentication, both endpoints send `connection.lease.request` with `{ connectionId, requestId, ticket }`. A matching `connection.lease.ack` carries both IDs, a replacement ticket and `leaseMs: 300000`. An explicit `connection.lease.close` identifies the connection by `connectionId`. Only a confirmed, unexpired lease permits continued use of a healthy data channel after control loss. The bundled single-account Server does not advertise this capability.
+[WebRTC control recovery](design/control-recovery.md). After Noise authentication, both endpoints send `connection.lease.request` with `{ connectionId, requestId, ticket }`. A matching `connection.lease.ack` carries both IDs, a replacement ticket and `leaseMs: 300000`. An explicit `connection.lease.close` identifies the connection by `connectionId`. Only a confirmed, unexpired lease permits continued use of a healthy data channel after control loss. The bundled self-hosted Server does not advertise this capability.
 
 ## Device pairing v1
 

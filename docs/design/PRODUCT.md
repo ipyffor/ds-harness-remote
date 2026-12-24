@@ -25,9 +25,9 @@ CodeX 和全部 ACP 后端默认关闭。Host 必须明确开启所需后端。
 
 ## 仓库边界
 
-本仓库实现 Plugin、Android、Browser Launcher、共享包、最小自部署 Server 和互操作工具。
-最小 Server 是单账号、文件持久化实现，可配置 WebRTC LAN/P2P/TURN 与加密 Relay，不提供 Remote Web 会话界面、独立 Relay attach/resume 或多账号。
-完整多账号 Server、Remote Web、Admin 与其基础设施在独立仓库维护。
+本仓库实现 Plugin、Android、Browser Launcher、共享包、最小多账号自部署 Server（部署方引导账号、默认关闭的邀请码注册与账号间隔离）和互操作工具。
+最小 Server 是文件持久化实现，可配置 WebRTC LAN/P2P/TURN 与加密 Relay；完整账号管理、邀请码签发、Remote Web 会话界面、Admin 与独立 Relay attach/resume 不在本仓库范围。
+完整站点、Remote Web、Admin 与其基础设施在独立仓库维护。
 
 CodeX 和 ACP 只在 Client 内存中投影 Workspace / Session / Chat，不写 DSH SessionStore、Workspace 数据库或 Harness 日志。
 文件树和预览只读；终端以 Host 用户权限运行，独立于 Agent 审批。AGY 图片仅写专用私有 tmp 缓存。独立 `workspace.upload.v1` 可向 Host 验证的当前会话工作区根上传文件；官方 `workspace/create` 可创建缺失的 Harness 工作区目录。两者不扩展为通用文件系统 RPC，CodeX Project 仍只注册已有目录。

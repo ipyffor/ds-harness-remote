@@ -61,6 +61,28 @@ export function parseWebrtcFallbackTimeoutMs(value: number | string | undefined)
   return timeoutMs
 }
 
+export const REGISTRATION_CODE_RANGE = { min: 12, max: 256 } as const
+
+/**
+ * Optional open-registration invitation code. Blank/unset disables registration;
+ * a configured code must be 12–256 characters after trimming. The value is
+ * never echoed in errors.
+ */
+export function parseRegistrationCode(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw new Error('Invalid DSH_SERVER_REGISTRATION_CODE: expected a string.')
+  }
+  const trimmed = value.trim()
+  if (trimmed === '') return undefined
+  if (trimmed.length < REGISTRATION_CODE_RANGE.min || trimmed.length > REGISTRATION_CODE_RANGE.max) {
+    throw new Error(
+      `Invalid DSH_SERVER_REGISTRATION_CODE: expected ${REGISTRATION_CODE_RANGE.min}-${REGISTRATION_CODE_RANGE.max} characters.`,
+    )
+  }
+  return trimmed
+}
+
 export function normalizeHelloTimeoutMs(value: unknown): number {
   return normalizeMs(value, HELLO_TIMEOUT_MS_RANGE, 'DSH_SERVER_HELLO_TIMEOUT_MS')
 }
