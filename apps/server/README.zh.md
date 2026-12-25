@@ -28,7 +28,7 @@
 
 `DSH_SERVER_ACCOUNT` 与 `DSH_SERVER_PASSWORD` 定义部署方控制的引导账号，沿用原有校验。注册默认关闭。设置 `DSH_SERVER_REGISTRATION_CODE` 即可开启；trim 后须为 12–256 字符。这是部署级、可复用的邀请码，不是一次性码；不会持久化、不会在 Web UI 展示，也不会写入日志。
 
-`GET /api/v1/auth/registration` 返回 `{"enabled": boolean}`，供最小 Web 页面判断是否展示注册入口。`POST /api/v1/auth/register` 仅接受严格 JSON `{"account", "password", "inviteCode"}`。账号为 `trim` + `lowercase` 规范化后的邮箱（最多 254 字符）；密码为 12–1024 字符，仅保存按账号随机加盐的 scrypt 校验值。注册成功返回 HTTP 201，响应字段与登录相同：`{"token", "account", "expiresAt", "profile", "isAdmin": false}`，并设置现有安全 Cookie。
+`GET /api/v1/auth/registration` 返回 `{"enabled": boolean}`，供最小 Web 页面判断是否展示注册入口。`POST /api/v1/auth/register` 仅接受严格 JSON `{"account", "password", "inviteCode"}`。账号为 `trim` + `lowercase` 规范化后的邮箱（最多 254 字符）；密码为 12–1024 字符，仅保存按账号随机加盐的 scrypt 校验值。注册成功返回 HTTP 201，响应字段与登录相同：`{"token", "account", "expiresAt", "profile", "isAdmin": false, "canChangePassword": true}`，并设置现有安全 Cookie。
 
 注册未开启、邀请码错误、账号已存在、邮箱或密码无效、JSON 含多余或重复字段时均 fail-closed。注册与登录按 IP 限流。登录对未知账号与错误密码返回相同错误，不暴露账号是否存在。账号总数上限为 1024（含引导账号）。邀请码、密码与 token 不写入日志。
 
@@ -45,7 +45,7 @@ Content-Type: application/json
 
 成功返回 `200 {"changed": true}` 并清除当前 Cookie；该账号全部 Web 会话和设备 token 立即失效、活动设备连接断开，需要用新密码重新登录。其他账号及其设备不受影响，待处理配对保留。新密码为 12–1024 字符且不能与当前密码相同。错误响应：未登录或会话失效 `401 ACCOUNT_AUTH_REQUIRED`；引导账号 `403 ACCOUNT_MANAGED_BY_ENV`；当前密码错误 `400 CURRENT_PASSWORD_INVALID`；新旧密码相同 `400 PASSWORD_UNCHANGED`；非 JSON content-type `415 INVALID_MESSAGE`，JSON 解析失败、字段缺失/多余或新密码不合规 `400 INVALID_MESSAGE`；频繁请求 `429 RATE_LIMITED`（每 IP 每分钟 10 次）。
 
-`GET /api/v1/auth/me` 额外返回 `canChangePassword`：引导账号为 `false`，其他注册账号为 `true`；登录和注册响应不包含该字段，Web 登录后会按需查询 `/auth/me`。引导账号密码只由 `DSH_SERVER_PASSWORD`（或 env 文件中的该变量）管理，修改后重启生效；在线改密固定返回 `403 ACCOUNT_MANAGED_BY_ENV`。
+`GET /api/v1/auth/me`、登录和注册响应均返回 `canChangePassword`：引导账号为 `false`，其他注册账号为 `true`。引导账号密码只由 `DSH_SERVER_PASSWORD`（或 env 文件中的该变量）管理，修改后重启生效；在线改密固定返回 `403 ACCOUNT_MANAGED_BY_ENV`。
 
 不提供邮件自助找回密码或 HTTP Admin。普通账号忘记密码时，必须先停服，再由运维在本机离线重置：
 

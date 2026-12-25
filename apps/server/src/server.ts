@@ -279,7 +279,12 @@ export function createRemoteServer(config: Config) {
     return store.authenticate(req.headers.authorization.slice(7))
   }
   function cookie(value: string, age: number): string { return `dsh_session=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${url.protocol === 'https:' ? '; Secure' : ''}` }
-  const profile = (account: string) => ({ account, profile: { displayName: account }, isAdmin: false })
+  const profile = (account: string) => ({
+    account,
+    profile: { displayName: account },
+    isAdmin: false,
+    canChangePassword: normalizeAccount(account) !== store.account,
+  })
   const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -548,7 +553,7 @@ export function createRemoteServer(config: Config) {
     }
     if (method === 'GET' && path === '/api/v1/auth/me') {
       const account = accountAuth(req)
-      json(res, 200, { ...profile(account), canChangePassword: normalizeAccount(account) !== store.account }); return
+      json(res, 200, profile(account)); return
     }
     if (method === 'POST' && path === '/api/v1/auth/logout') {
       const key = hash(token(req))

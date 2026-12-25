@@ -262,3 +262,45 @@ it('rate limits password changes per client address', async () => {
   expect(limited.data.error.retryable).toBe(true)
   expect((await login(account, oldPassword)).status).toBe(200)
 })
+
+it('returns canChangePassword on login, register and /auth/me responses', async () => {
+  await start()
+  const bootstrapLogin = await login(bootstrapAccount, bootstrapPassword)
+  expect(bootstrapLogin.status).toBe(200)
+  expect(bootstrapLogin.data).toMatchObject({
+    account: bootstrapAccount,
+    profile: { displayName: bootstrapAccount },
+    isAdmin: false,
+    canChangePassword: false,
+  })
+  expect(typeof bootstrapLogin.data.token).toBe('string')
+  expect(typeof bootstrapLogin.data.expiresAt).toBe('number')
+  expect((await request('/auth/me', 'GET', undefined, bootstrapLogin.data.token)).data.canChangePassword).toBe(false)
+
+  const registered = await request('/auth/register', 'POST', { account, password: oldPassword, inviteCode })
+  expect(registered.status).toBe(201)
+  expect(registered.data).toMatchObject({
+    account,
+    profile: { displayName: account },
+    isAdmin: false,
+    canChangePassword: true,
+  })
+  expect(typeof registered.data.token).toBe('string')
+  expect(typeof registered.data.expiresAt).toBe('number')
+  expect((await request('/auth/me', 'GET', undefined, registered.data.token)).data.canChangePassword).toBe(true)
+
+  const normalLogin = await login(account, oldPassword)
+  expect(normalLogin.status).toBe(200)
+  expect(normalLogin.data).toMatchObject({
+    account,
+    profile: { displayName: account },
+    isAdmin: false,
+    canChangePassword: true,
+  })
+  expect((await request('/auth/me', 'GET', undefined, normalLogin.data.token)).data.canChangePassword).toBe(true)
+
+  const failedLogin = await login(account, 'wrong-password-123')
+  expect(failedLogin.status).toBe(401)
+  expect(failedLogin.data.error.code).toBe('AUTH_INVALID')
+  expect(failedLogin.data).not.toHaveProperty('canChangePassword')
+})

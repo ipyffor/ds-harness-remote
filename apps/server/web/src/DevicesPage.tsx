@@ -2,7 +2,7 @@
 import { Alert, Button, Card, Empty, Input, Layout, Popconfirm, Space, Table, Tag, Typography } from 'antd'
 import { DeleteOutlined, EditOutlined, GithubOutlined } from '@ant-design/icons'
 import type { TableColumnsType } from 'antd'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, RequestError, type Device, type DeviceList } from './api'
 import { ChangePasswordModal } from './ChangePasswordModal'
 import { ThemeToggle } from './ThemeToggle'
@@ -21,39 +21,75 @@ export function DevicesPage({ account, canChangePassword, onPasswordChanged, onS
   const [newName, setNewName] = useState('')
   const [savingName, setSavingName] = useState(false)
   const [removing, setRemoving] = useState('')
+  // Async callbacks must not touch state or navigate after unmount (including StrictMode's
+  // setup-cleanup-setup), and a load superseded by a newer one must stay silent.
+  const activeRef = useRef(true)
+  const loadSeqRef = useRef(0)
   const load = useCallback(async () => {
+    if (!activeRef.current) return
+    const seq = ++loadSeqRef.current
     setLoading(true); setError('')
-    try { const data = await api<DeviceList>('/account/devices'); setResult(data); setUpdated(new Date().toLocaleTimeString('zh-CN')) }
-    catch (err) { if (err instanceof RequestError && err.status === 401) onSignedOut(); else setError(err instanceof Error ? err.message : '加载失败，请重试。') }
-    finally { setLoading(false) }
+    try {
+      const data = await api<DeviceList>('/account/devices')
+      if (!activeRef.current || loadSeqRef.current !== seq) return
+      setResult(data); setUpdated(new Date().toLocaleTimeString('zh-CN'))
+    } catch (err) {
+      if (!activeRef.current || loadSeqRef.current !== seq) return
+      if (err instanceof RequestError && err.status === 401) onSignedOut()
+      else setError(err instanceof Error ? err.message : '加载失败，请重试。')
+    } finally {
+      if (activeRef.current && loadSeqRef.current === seq) setLoading(false)
+    }
   }, [onSignedOut])
   async function submitRename() {
     if (!renaming) return
     const name = newName.trim()
     if (!name) { setError('设备名称不能为空'); return }
     setSavingName(true); setError('')
-    try { await api(`/devices/${encodeURIComponent(renaming.deviceId)}/name`, { name }); setRenaming(undefined); await load() }
-    catch (err) { setError(err instanceof Error ? err.message : '改名失败，请重试。') }
-    finally { setSavingName(false) }
+    try {
+      await api(`/devices/${encodeURIComponent(renaming.deviceId)}/name`, { name })
+      if (!activeRef.current) return
+      setRenaming(undefined); await load()
+    } catch (err) {
+      if (!activeRef.current) return
+      setError(err instanceof Error ? err.message : '改名失败，请重试。')
+    } finally { if (activeRef.current) setSavingName(false) }
   }
   async function removeDevice(d: Device) {
     setRemoving(d.deviceId); setError('')
     try {
       await api(`/account/devices/${encodeURIComponent(d.deviceId)}`, undefined, 'DELETE')
+      if (!activeRef.current) return
       if (renaming?.deviceId === d.deviceId) setRenaming(undefined)
       await load()
     } catch (err) {
+      if (!activeRef.current) return
       if (err instanceof RequestError && err.status === 401) onSignedOut()
       else setError(err instanceof Error ? err.message : '删除失败，请重试。')
-    } finally { setRemoving('') }
+    } finally { if (activeRef.current) setRemoving('') }
   }
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    activeRef.current = true
+    void load()
+    return () => {
+      activeRef.current = false
+      loadSeqRef.current += 1
+    }
+  }, [load])
   async function logout() {
     setLoggingOut(true)
-    try { await api('/auth/logout', {}); onSignedOut() }
-    catch (err) { setError(err instanceof Error ? err.message : '退出失败，请重试。') }
-    finally { setLoggingOut(false) }
+    try { await api('/auth/logout', {}); if (!activeRef.current) return; onSignedOut() }
+    catch (err) { if (!activeRef.current) return; setError(err instanceof Error ? err.message : '退出失败，请重试。') }
+    finally { if (activeRef.current) setLoggingOut(false) }
   }
+  const handlePasswordChanged = useCallback(() => {
+    // Deactivate synchronously: this callback unmounts the page, but a stale request can settle
+    // before React commits that unmount and would otherwise call onSignedOut() and replace the
+    // "password changed" notice/redirect.
+    activeRef.current = false
+    loadSeqRef.current += 1
+    onPasswordChanged()
+  }, [onPasswordChanged])
   const devices = [...(result?.items ?? [])].sort((a, b) => Number(b.online) - Number(a.online))
   const columns: TableColumnsType<Device> = [
     {
@@ -89,6 +125,6 @@ export function DevicesPage({ account, canChangePassword, onPasswordChanged, onS
         {updated && <Paragraph className="selfhost-caption" type="secondary">更新于 {updated}</Paragraph>}
       </div></div></div>
     </Layout.Content><SiteFooter />
-    <ChangePasswordModal open={passwordChangeAllowed && changePasswordOpen} onCancel={() => setChangePasswordOpen(false)} onPasswordChanged={onPasswordChanged} />
+    <ChangePasswordModal open={passwordChangeAllowed && changePasswordOpen} onCancel={() => setChangePasswordOpen(false)} onPasswordChanged={handlePasswordChanged} />
   </>
 }

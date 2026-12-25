@@ -75,7 +75,8 @@ Content-Type: application/json
   "expiresAt": 1786000000000,
   "account": "user@example.com",
   "profile": {},
-  "isAdmin": false
+  "isAdmin": false,
+  "canChangePassword": true
 }
 ```
 
@@ -98,7 +99,7 @@ Content-Type: application/json
 
 注册默认关闭，仅当自部署 Server 设置非空 `DSH_SERVER_REGISTRATION_CODE` 时开启；trim 后须为 12–256 字符，是部署级可复用邀请码，不是一次性码。`GET /api/v1/auth/registration` 返回 `{"enabled":boolean}`；`POST /api/v1/auth/register` 只接受上述严格 JSON，成功返回 HTTP 201 与登录相同的响应结构并设置安全 Cookie。账号为 `trim` + `lowercase` 后的邮箱（最多 254 字符），密码 12–1024 字符；注册未开启、邀请码错误、账号已存在或参数无效时均 fail-closed。账号间设备与配对相互隔离，`/auth/me` 与设备接口按当前会话账号判定；退出登录只撤销当前 Web 会话，不撤销设备令牌。
 
-`GET /api/v1/auth/me` 额外返回 `canChangePassword`：引导账号为 `false`，其他注册账号为 `true`；登录与注册响应不包含该字段。普通注册账号可携带当前 Web 会话调用 `POST /api/v1/auth/change-password`，请求体为严格 JSON `{"currentPassword":"当前密码","newPassword":"至少 12 个字符的新密码"}`；成功返回 `200 {"changed":true}`，撤销该账号全部 Web 会话与设备 token、断开活动设备连接并清除当前 Cookie，其他账号与待处理配对不受影响。改密以状态持久化为提交点，提交后的会话/Cookie 清理与设备断连逐项 best-effort 执行，不回滚已提交结果，也不改变成功响应。引导账号返回 `403 ACCOUNT_MANAGED_BY_ENV`，当前密码错误为 `CURRENT_PASSWORD_INVALID`，新旧密码相同为 `PASSWORD_UNCHANGED`，按每 IP 每分钟 10 次限流。不提供邮件自助找回或 HTTP Admin；普通账号遗忘密码由运维停服后在 Server 本机使用 `reset-password` CLI 重置。
+`GET /api/v1/auth/me`、登录与注册响应均返回 `canChangePassword`：引导账号为 `false`，其他注册账号为 `true`。普通注册账号可携带当前 Web 会话调用 `POST /api/v1/auth/change-password`，请求体为严格 JSON `{"currentPassword":"当前密码","newPassword":"至少 12 个字符的新密码"}`；成功返回 `200 {"changed":true}`，撤销该账号全部 Web 会话与设备 token、断开活动设备连接并清除当前 Cookie，其他账号与待处理配对不受影响。改密以状态持久化为提交点，提交后的会话/Cookie 清理与设备断连逐项 best-effort 执行，不回滚已提交结果，也不改变成功响应。引导账号返回 `403 ACCOUNT_MANAGED_BY_ENV`，当前密码错误为 `CURRENT_PASSWORD_INVALID`，新旧密码相同为 `PASSWORD_UNCHANGED`，按每 IP 每分钟 10 次限流。不提供邮件自助找回或 HTTP Admin；普通账号遗忘密码由运维停服后在 Server 本机使用 `reset-password` CLI 重置。
 
 ### 3.2 OAuth 与扫码登录
 

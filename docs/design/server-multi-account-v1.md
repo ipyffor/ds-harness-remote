@@ -27,9 +27,9 @@
 ### D3. API 与 Web
 
 - `GET /api/v1/auth/registration` 返回 `{ enabled: boolean }`，仅用于最小 Web 页面判断是否展示注册入口。
-- `POST /api/v1/auth/register` 使用 strict JSON `{ account, password, inviteCode }`。成功返回 201，并返回与现有登录完全兼容的 `{ token, account, expiresAt, profile, isAdmin:false }`，同时设置现有安全 Cookie。
+- `POST /api/v1/auth/register` 使用 strict JSON `{ account, password, inviteCode }`。成功返回 201，并返回与现有登录完全兼容的 `{ token, account, expiresAt, profile, isAdmin:false, canChangePassword }`，同时设置现有安全 Cookie。
 - 登录成功返回请求账号的身份；`/auth/me`、设备列表和设备操作均使用 session 中的账号，不再读取全局配置账号。
-- `GET /api/v1/auth/me` 在身份字段之外返回 `canChangePassword`：引导账号为 `false`，其他注册账号为 `true`；登录和注册响应保持原有字段，不包含该字段。
+- `GET /api/v1/auth/me`、登录和注册响应均返回 `canChangePassword`：引导账号为 `false`，其他注册账号为 `true`。
 - `POST /api/v1/auth/change-password` 接受严格 JSON `{ currentPassword, newPassword }`，要求当前 Web session。普通账号成功返回 200 `{ changed: true }`，撤销该账号全部 Web session 与设备 token、断开其活动设备连接并清除当前 Cookie，旧口令随即失效；新密码 12–1024 字符，当前口令错误返回 400 `CURRENT_PASSWORD_INVALID`，新旧相同返回 400 `PASSWORD_UNCHANGED`，引导账号返回 403 `ACCOUNT_MANAGED_BY_ENV`，按 IP 限流。其他账号及其设备不受影响，待处理 pairings 不清除。改密以状态持久化为提交点；提交后的会话、Cookie 清理与活动设备断连按 best-effort 逐项执行，单项失败不回滚已提交的 verifier、token 撤销或成功响应（见 D8）。
 - 引导账号密码只由 `DSH_SERVER_PASSWORD`（或 env 文件中的该变量）管理，在线不提供修改。
 - 登出只撤销当前 Web session，不撤销该账号或其他账号的设备 token，保持现有行为。
@@ -95,7 +95,7 @@
 | AC-13 | 设备注册/token pair 请求和响应契约不增加 `account` 字段，protocol fixtures 与共享包无需因本需求变更。 |
 | AC-14 | Web 可完成注册、登录和普通账号改密；引导账号不提供可用改密入口；注册关闭时不展示可用注册入口。不存在 Admin、账号列表或 Remote Web 会话 UI。 |
 | AC-15 | 账号达到 1024 后拒绝注册；所有内存和持久化集合仍有界，失败请求不绕过限额。 |
-| AC-16 | 普通账号改密需当前口令与会话；成功后该账号全部 Web session 与设备 token 失效、活动设备连接断开、当前 Cookie 清除，旧口令不可登录、新口令可登录，其他账号不受影响且 pairings 保留；提交后的清理按 best-effort 逐项容错，不影响已提交结果或 200 响应；引导账号在线改密返回 403 `ACCOUNT_MANAGED_BY_ENV`；`/auth/me` 的 `canChangePassword` 正确，登录/注册响应不额外带该字段。 |
+| AC-16 | 普通账号改密需当前口令与会话；成功后该账号全部 Web session 与设备 token 失效、活动设备连接断开、当前 Cookie 清除，旧口令不可登录、新口令可登录，其他账号不受影响且 pairings 保留；提交后的清理按 best-effort 逐项容错，不影响已提交结果或 200 响应；引导账号在线改密返回 403 `ACCOUNT_MANAGED_BY_ENV`；`/auth/me`、登录与注册响应的 `canChangePassword` 正确。 |
 | AC-17 | 停服后本地 CLI 可重置指定普通账号密码，拒绝引导账号；运行中的锁阻止重置；仅重置目标账号并保留其他账号、设备、membership 和 pairings，写入前创建 0600 备份并以临时文件 + rename 原子替换；成功写入 CLI 审计，审计失败不改变重置结果；退出码和审计字段符合 D8，状态仍为 v3 且不含密码、token、邀请码或请求体。 |
 | AC-18 | 数据文件锁以 0600 完整临时文件 + 硬链接原子发布，记录 PID/随机 token；释放仅在 token 匹配时删除自身锁；仅有效且持有 PID 已退出的锁可在取得 `<lock>.reclaim` 守卫并复核后回收；空/不可读锁、持有者已退出或不可读的回收守卫均 fail-closed，跨 Docker PID namespace 不依赖 PID 自动回收。CLI 的 `DSH_SERVER_ACCOUNT` 与 `state.configuredAccount` 归一化后不一致时拒绝重置，且不创建备份、不改状态、不写审计。 |
 
