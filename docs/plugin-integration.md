@@ -98,6 +98,8 @@ Content-Type: application/json
 
 注册默认关闭，仅当自部署 Server 设置非空 `DSH_SERVER_REGISTRATION_CODE` 时开启；trim 后须为 12–256 字符，是部署级可复用邀请码，不是一次性码。`GET /api/v1/auth/registration` 返回 `{"enabled":boolean}`；`POST /api/v1/auth/register` 只接受上述严格 JSON，成功返回 HTTP 201 与登录相同的响应结构并设置安全 Cookie。账号为 `trim` + `lowercase` 后的邮箱（最多 254 字符），密码 12–1024 字符；注册未开启、邀请码错误、账号已存在或参数无效时均 fail-closed。账号间设备与配对相互隔离，`/auth/me` 与设备接口按当前会话账号判定；退出登录只撤销当前 Web 会话，不撤销设备令牌。
 
+`GET /api/v1/auth/me` 额外返回 `canChangePassword`：引导账号为 `false`，其他注册账号为 `true`；登录与注册响应不包含该字段。普通注册账号可携带当前 Web 会话调用 `POST /api/v1/auth/change-password`，请求体为严格 JSON `{"currentPassword":"当前密码","newPassword":"至少 12 个字符的新密码"}`；成功返回 `200 {"changed":true}`，撤销该账号全部 Web 会话与设备 token、断开活动设备连接并清除当前 Cookie，其他账号与待处理配对不受影响。改密以状态持久化为提交点，提交后的会话/Cookie 清理与设备断连逐项 best-effort 执行，不回滚已提交结果，也不改变成功响应。引导账号返回 `403 ACCOUNT_MANAGED_BY_ENV`，当前密码错误为 `CURRENT_PASSWORD_INVALID`，新旧密码相同为 `PASSWORD_UNCHANGED`，按每 IP 每分钟 10 次限流。不提供邮件自助找回或 HTTP Admin；普通账号遗忘密码由运维停服后在 Server 本机使用 `reset-password` CLI 重置。
+
 ### 3.2 OAuth 与扫码登录
 
 客户端先匿名获取当前 Server 可用的 OAuth 列表：
@@ -587,9 +589,11 @@ server changed       → NO_SERVER（切换到该 Server 独立的本地状态�
 
 ## 最小自部署 Server
 
-本仓库 `apps/server` 提供账号密码与受控注册、设备注册/自有角色注册、刷新、设备详情、Control、WebRTC signaling/TURN credential 与 Relay API 子集。部署方引导账号来自 `DSH_SERVER_ACCOUNT`，密码来自 `DSH_SERVER_PASSWORD`；设置 `DSH_SERVER_REGISTRATION_CODE` 可开启部署级可复用的邀请码注册，默认关闭。WebRTC 的 STUN/TURN 由 `DSH_SERVER_STUN_URLS` / `DSH_SERVER_TURN_URLS` / `DSH_SERVER_TURN_SECRET` 配置，留空时保持 Relay-only。
+本仓库 `apps/server` 提供账号密码与受控注册、普通账号改密、设备注册/自有角色注册、刷新、设备详情、Control、WebRTC signaling/TURN credential 与 Relay API 子集。部署方引导账号来自 `DSH_SERVER_ACCOUNT`，密码来自 `DSH_SERVER_PASSWORD`；设置 `DSH_SERVER_REGISTRATION_CODE` 可开启部署级可复用的邀请码注册，默认关闭。WebRTC 的 STUN/TURN 由 `DSH_SERVER_STUN_URLS` / `DSH_SERVER_TURN_URLS` / `DSH_SERVER_TURN_SECRET` 配置，留空时保持 Relay-only。
 
-每个账号的设备归属与配对相互隔离，同一 IP 的注册和登录均受限流。状态文件升级至 v3，升级前需停服并备份数据卷；`configuredAccount` 与 `DSH_SERVER_ACCOUNT` 不一致时 Server 启动失败且不改写文件。修改引导密码只更新该账号、撤销该账号设备令牌，并清除全部待处理配对（部署级配对密钥随之变化），其他账号不受影响。配置自定义 Server 地址后选择账号密码登录。运行方法见 [README](../apps/server/README.zh.md)。
+每个账号的设备归属与配对相互隔离，同一 IP 的注册和登录均受限流。状态文件升级至 v3，升级前需停服并备份数据卷；`configuredAccount` 与 `DSH_SERVER_ACCOUNT` 不一致时 Server 启动失败且不改写文件。普通账号登录后可自助改密；改密以状态持久化为提交点，提交后的会话/Cookie 清理与设备断连逐项 best-effort，不回滚、不改变成功响应。引导账号密码由 `DSH_SERVER_PASSWORD` 管理，在线改密返回 `403 ACCOUNT_MANAGED_BY_ENV`，修改环境变量并重启后才会更新。修改引导密码只更新该账号、撤销该账号设备令牌，并清除全部待处理配对（部署级配对密钥随之变化），其他账号不受影响。忘记普通账号密码时须停服后使用本地 `reset-password` CLI；CLI 的 `DSH_SERVER_ACCOUNT` 与状态 `configuredAccount` 归一化后必须一致，否则拒绝且不备份、不改状态、不写审计；CLI 以状态判定并拒绝引导账号。Server 运行期间持有 `<DSH_SERVER_DATA_FILE>.lock`；锁以完整 0600 临时文件 + 硬链接原子发布，释放校验 token；仅有效死锁可在取得 `.lock.reclaim` 守卫并复核后回收，空/不可读锁与陈旧或不可读守卫 fail-closed。跨 Docker PID namespace 不得仅凭 PID 自动回收，须确认 Server 停止且无进程使用状态文件后人工处理遗留锁和守卫。离线重置在状态原子写回成功后才写审计；审计失败仅告警且仍退出 0。配置自定义 Server 地址后选择账号密码登录。
+
+认证审计默认写入 `<DSH_SERVER_DATA_FILE>` 同目录的 `auth-audit.jsonl`，可由 `DSH_SERVER_AUTH_AUDIT_FILE` 覆盖；目录新建时为 0700（既有目录不改权限），文件追加前后及轮转归档（含既有归档）均为 0600；追加将超过 10 MiB 时先轮转、最多保留 3 个归档；不记录密码、token、Cookie、邀请码或请求体，写失败不阻断认证。`apps/server/compose.yaml` 已透传 `DSH_SERVER_AUTH_AUDIT_FILE`；Docker 内该路径按容器解析，应使用数据卷内路径（如 `/data/auth-audit.jsonl`）。运行方法见 [README](../apps/server/README.zh.md#修改密码与离线重置)。
 
 ## Device pairing v1
 

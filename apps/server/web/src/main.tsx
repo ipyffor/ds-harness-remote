@@ -21,6 +21,7 @@ function App() {
   const dark = colorTheme === 'dark'
   const [account, setAccount] = useState<Account | null>()
   const [error, setError] = useState<string>()
+  const [notice, setNotice] = useState<string>()
   const [path, setPath] = useState(() => window.location.pathname)
   // Keep route state and URL in sync without dispatching popstate: dispatching synchronously makes
   // React commit the route change separately, so an auth transition can render an intermediate
@@ -30,7 +31,7 @@ function App() {
     if (window.location.pathname !== next) window.history.pushState({}, '', next)
     setPath(next)
   }, [])
-  const signedOut = useCallback(() => { setAccount(null); go('/') }, [go])
+  const signedOut = useCallback(() => { setNotice(undefined); setAccount(null); go('/') }, [go])
   useEffect(() => {
     const onPopState = () => setPath(window.location.pathname)
     window.addEventListener('popstate', onPopState)
@@ -47,13 +48,24 @@ function App() {
     if (justLoggedIn.current) { justLoggedIn.current = false; return }
     if (account === null && path === '/app/remote') go('/app/login')
   }, [account, path, go])
-  const login = useCallback((next: Account) => { justLoggedIn.current = true; setAccount(next); go('/app/remote') }, [go])
+  const login = useCallback((next: Account) => {
+    justLoggedIn.current = true; setNotice(undefined); setAccount(next); go('/app/remote')
+    // Older servers only expose canChangePassword from /auth/me; refresh once the login response omits it.
+    if (next.canChangePassword === undefined) {
+      void api<Account>('/auth/me').then(fresh => { setAccount(current => current === next ? fresh : current) }).catch(() => {})
+    }
+  }, [go])
+  const passwordChanged = useCallback(() => {
+    setAccount(null)
+    setNotice('密码已修改，请重新登录。')
+    go('/app/login')
+  }, [go])
   const content = account === undefined
     ? <div className="route-loading auth-route-loading" role="status">正在检查登录状态…</div>
     : path === '/app/remote' && account
-      ? <DevicesPage account={account.account} onSignedOut={signedOut} />
+      ? <DevicesPage account={account.account} canChangePassword={account.canChangePassword} onPasswordChanged={passwordChanged} onSignedOut={signedOut} />
       : path === '/app/login'
-        ? <LoginPanel onAuthSuccess={login} initialError={error} />
+        ? <LoginPanel onAuthSuccess={login} initialError={error} initialNotice={notice} />
         : <HomePage />
   return <ConfigProvider locale={zhCN} theme={{
     algorithm: dark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,

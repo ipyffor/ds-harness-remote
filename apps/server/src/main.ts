@@ -1,4 +1,4 @@
-import { resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import {
   createRemoteServer,
   parseHelloTimeout,
@@ -10,6 +10,7 @@ import {
 import { parseLogLevel } from './logger.js'
 import { parseIceConfig } from './ice.js'
 import { parseRegistrationCode, parseWebrtcFallbackTimeoutMs } from './config.js'
+import { acquireDataFileLock } from './data-file-lock.js'
 
 const port = Number(process.env.DSH_SERVER_PORT ?? '8080')
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid DSH_SERVER_PORT.')
@@ -21,11 +22,18 @@ const forceTerminateGraceMs = parseForceTerminateGrace(process.env.DSH_SERVER_FO
 const maxFramesPerSec = parseMaxFramesPerSec(process.env.DSH_SERVER_MAX_FRAMES_PER_SEC)
 const logLevel = parseLogLevel(process.env.DSH_SERVER_LOG_LEVEL)
 
+const dataFile = resolve(process.env.DSH_SERVER_DATA_FILE ?? 'data/state.json')
+const authAuditFile = process.env.DSH_SERVER_AUTH_AUDIT_FILE?.trim()
+  ? resolve(process.env.DSH_SERVER_AUTH_AUDIT_FILE)
+  : join(dirname(dataFile), 'auth-audit.jsonl')
+const dataLock = acquireDataFileLock(dataFile)
+process.once('exit', () => dataLock.release())
+
 const app = createRemoteServer({
   account: process.env.DSH_SERVER_ACCOUNT ?? '',
   password: process.env.DSH_SERVER_PASSWORD ?? '',
   publicUrl: process.env.DSH_SERVER_PUBLIC_URL ?? `http://localhost:${port}`,
-  dataFile: resolve(process.env.DSH_SERVER_DATA_FILE ?? 'data/state.json'),
+  dataFile,
   trustedProxyIps: (process.env.DSH_SERVER_TRUSTED_PROXY_IPS ?? '').split(',').map(value => value.trim()).filter(Boolean),
   helloTimeoutMs,
   webrtcFallbackTimeoutMs: parseWebrtcFallbackTimeoutMs(process.env.DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS),
@@ -38,13 +46,14 @@ const app = createRemoteServer({
   p2p: { enabled: process.env.DSH_SERVER_P2P_ENABLED === '1' },
   devicePairing: { enabled: process.env.DSH_SERVER_DEVICE_PAIRING_ENABLED !== '0' },
   registrationCode: parseRegistrationCode(process.env.DSH_SERVER_REGISTRATION_CODE),
+  authAuditFile,
   attentionWebhookUrl: process.env.DSH_SERVER_ATTENTION_WEBHOOK_URL,
 })
 app.server.listen(port, process.env.DSH_SERVER_HOST ?? '127.0.0.1', () => console.info(`Remote Server listening on port ${port}`))
-app.server.on('error', () => { console.error('Remote Server could not listen. Check address and port.'); process.exitCode = 1; app.gateway.close() })
+app.server.on('error', () => { console.error('Remote Server could not listen. Check address and port.'); dataLock.release(); process.exitCode = 1; app.gateway.close() })
 let stopping = false
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   if (stopping) return
   stopping = true
-  void app.close().then(() => { process.exitCode = 0 }, () => { process.exitCode = 1 })
+  void app.close().then(() => { process.exitCode = 0 }, () => { process.exitCode = 1 }).finally(() => dataLock.release())
 })

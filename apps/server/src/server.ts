@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
@@ -22,6 +22,7 @@ import { fileP2pHistory, type P2pHistory } from './p2p-history.js'
 import { AttentionWebhookDispatcher, type AttentionWebhookOptions } from './attention-webhook.js'
 import { buildIceServers, parseIceConfig, type IceConfig } from './ice.js'
 import { Logger, type LogLevel } from './logger.js'
+import { AuthAuditLog, type AuthAuditEvent, type AuthAuditOutcome } from './auth-audit.js'
 import {
   FORCE_TERMINATE_GRACE_MS_RANGE,
   HEARTBEAT_DISCONNECT_MS_MAX,
@@ -63,6 +64,7 @@ export interface Config {
   p2p?: { enabled: boolean; history?: P2pHistory }
   devicePairing?: boolean | DevicePairingConfig
   registrationCode?: string
+  authAuditFile?: string
   attentionWebhookUrl?: string
   attentionWebhookOptions?: Omit<AttentionWebhookOptions, 'logger'>
 }
@@ -115,6 +117,10 @@ const registerSchema = z.object({
   account: z.string().trim().min(1).max(254).email(),
   password: z.string().min(12).max(1024),
   inviteCode: z.string().min(1).max(512),
+}).strict()
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(1024),
+  newPassword: z.string().min(12).max(1024),
 }).strict()
 const publicDir = fileURLToPath(new URL('../dist/public/', import.meta.url))
 function readAssets(): Map<string, Buffer> {
@@ -287,7 +293,26 @@ export function createRemoteServer(config: Config) {
     })
   })
   const logger = new Logger('server', config.logLevel ?? 'info')
+  const authAudit = new AuthAuditLog({ file: config.authAuditFile || join(dirname(config.dataFile), 'auth-audit.jsonl') })
   store.onPersistError = error => logger.error('store_save_failed', redactPersistError(error))
+  async function auditAuth(
+    event: AuthAuditEvent,
+    outcome: AuthAuditOutcome,
+    account: string,
+    reason: string,
+    client: string,
+  ): Promise<void> {
+    try {
+      await authAudit.append({ event, outcome, account, reason, clientAddress: client, source: 'http' })
+    } catch (error) {
+      logger.warn('auth_audit_failed', { event, outcome, ...redactPersistError(error) })
+    }
+  }
+  function auditReason(error: unknown): string {
+    if (error instanceof ApiError) return error.auditReason ?? error.code.toLowerCase()
+    if (error instanceof z.ZodError) return 'invalid_request'
+    return 'internal_error'
+  }
   const attentionWebhook = attentionWebhookUrl
     ? new AttentionWebhookDispatcher(attentionWebhookUrl, {
         ...config.attentionWebhookOptions,
@@ -443,38 +468,95 @@ export function createRemoteServer(config: Config) {
       return
     }
     if (method === 'POST' && path === '/api/v1/auth/register') {
-      rate(`register:${client}`, 10)
-      if (!registrationCode) throw new ApiError('REGISTRATION_DISABLED', 403)
-      const credentials = registerSchema.parse(await body(req))
-      if (!equal(credentials.inviteCode, registrationCode)) throw new ApiError('INVITE_INVALID', 403)
-      const account = normalizeAccount(credentials.account)
-      if (store.hasAccount(account)) throw new ApiError('ACCOUNT_EXISTS', 409)
-      const release = reserveSession()
+      let account = ''
+      let recorded = false
       try {
-        const issued = issueSession()
-        await store.createAccount(account, credentials.password)
-        commitSession(res, account, issued, release)
-        json(res, 201, { ...profile(account), token: issued.token, expiresAt: issued.expiresAt })
+        rate(`register:${client}`, 10)
+        if (!registrationCode) throw new ApiError('REGISTRATION_DISABLED', 403)
+        const credentials = registerSchema.parse(await body(req))
+        account = normalizeAccount(credentials.account)
+        if (!equal(credentials.inviteCode, registrationCode)) throw new ApiError('INVITE_INVALID', 403)
+        if (store.hasAccount(account)) throw new ApiError('ACCOUNT_EXISTS', 409)
+        const release = reserveSession()
+        try {
+          const issued = issueSession()
+          await store.createAccount(account, credentials.password)
+          commitSession(res, account, issued, release)
+          await auditAuth('register', 'success', account, 'ok', client)
+          recorded = true
+          json(res, 201, { ...profile(account), token: issued.token, expiresAt: issued.expiresAt })
+        } catch (error) {
+          release()
+          throw error
+        }
       } catch (error) {
-        release()
+        if (!recorded) await auditAuth('register', 'failure', account, auditReason(error), client)
         throw error
       }
       return
     }
     if (method === 'POST' && path === '/api/v1/auth/login') {
-      rate(`login:${client}`, 20)
-      const credentials = loginSchema.parse(await body(req))
-      const account = normalizeAccount(credentials.email)
-      if (!store.verifyPassword(account, credentials.password)) throw new ApiError('AUTH_INVALID', 401)
-      const { token: value, expiresAt } = createSession(res, account)
-      json(res, 200, { ...profile(account), token: value, expiresAt }); return
+      let account = ''
+      let recorded = false
+      try {
+        rate(`login:${client}`, 20)
+        const credentials = loginSchema.parse(await body(req))
+        account = normalizeAccount(credentials.email)
+        const verification = store.verifyPasswordDetailed(account, credentials.password)
+        if (!verification.ok) throw new ApiError('AUTH_INVALID', 401, verification.reason)
+        const { token: value, expiresAt } = createSession(res, account)
+        await auditAuth('login', 'success', account, 'ok', client)
+        recorded = true
+        json(res, 200, { ...profile(account), token: value, expiresAt }); return
+      } catch (error) {
+        if (!recorded) await auditAuth('login', 'failure', account, auditReason(error), client)
+        throw error
+      }
+    }
+    if (method === 'POST' && path === '/api/v1/auth/change-password') {
+      let account = ''
+      let recorded = false
+      try {
+        rate(`change-password:${client}`, 10)
+        account = accountAuth(req)
+        const credentials = changePasswordSchema.parse(await body(req))
+        await store.changePassword(account, credentials.currentPassword, credentials.newPassword)
+        // The password change is already committed. Best-effort cleanup must
+        // not turn that success into a 500, and one failure must not skip the
+        // remaining sessions or devices.
+        for (const [key, session] of [...sessions]) {
+          if (session.account !== account) continue
+          try {
+            sessions.delete(key)
+          } catch {
+            // Continue clearing the remaining sessions.
+          }
+        }
+        try {
+          res.setHeader('Set-Cookie', cookie('', 0))
+        } catch {
+          // The password change already succeeded; the cookie may still be
+          // rejected by the client, but the session entry above is gone.
+        }
+        await auditAuth('change_password', 'success', account, 'ok', client)
+        recorded = true
+        json(res, 200, { changed: true }); return
+      } catch (error) {
+        if (!recorded) await auditAuth('change_password', 'failure', account, auditReason(error), client)
+        throw error
+      }
     }
     if (method === 'GET' && path === '/api/v1/auth/me') {
       const account = accountAuth(req)
-      json(res, 200, profile(account)); return
+      json(res, 200, { ...profile(account), canChangePassword: normalizeAccount(account) !== store.account }); return
     }
     if (method === 'POST' && path === '/api/v1/auth/logout') {
-      sessions.delete(hash(token(req))); res.setHeader('Set-Cookie', cookie('', 0)); json(res, 200, { status: 'ok' }); return
+      const key = hash(token(req))
+      const session = sessions.get(key)
+      sessions.delete(key)
+      res.setHeader('Set-Cookie', cookie('', 0))
+      await auditAuth('logout', 'success', session?.account ?? '', session ? 'ok' : 'no_session', client)
+      json(res, 200, { status: 'ok' }); return
     }
     if (method === 'GET' && path === '/api/v1/account/devices') {
       const account = accountAuth(req)
@@ -543,8 +625,22 @@ export function createRemoteServer(config: Config) {
       json(res, 200, await store.reauthorize(device, () => accountAuth(req), account)); return
     }
     if (method === 'POST' && path === '/api/v1/auth/refresh') {
-      const data = deviceRefreshRequestSchema.parse(await body(req))
-      json(res, 200, await store.refresh(data.deviceId, data.refreshToken)); return
+      let deviceId = ''
+      let succeeded = false
+      try {
+        const data = deviceRefreshRequestSchema.parse(await body(req))
+        deviceId = data.deviceId
+        const issued = await store.refresh(data.deviceId, data.refreshToken)
+        succeeded = true
+        json(res, 200, issued); return
+      } catch (error) {
+        if (!succeeded) {
+          const device = deviceId ? store.getRaw(deviceId) : undefined
+          const account = device?.ownerAccount ? normalizeAccount(device.ownerAccount) : ''
+          await auditAuth('refresh_failed', 'failure', account, auditReason(error), client)
+        }
+        throw error
+      }
     }
     if (method === 'DELETE' && path === '/api/v1/devices/self') {
       const selfId = deviceAuth(req).descriptor.deviceId

@@ -4,10 +4,14 @@ import { DeleteOutlined, EditOutlined, GithubOutlined } from '@ant-design/icons'
 import type { TableColumnsType } from 'antd'
 import { useCallback, useEffect, useState } from 'react'
 import { api, RequestError, type Device, type DeviceList } from './api'
+import { ChangePasswordModal } from './ChangePasswordModal'
 import { ThemeToggle } from './ThemeToggle'
 import { SiteFooter } from './SiteFooter'
 const { Paragraph, Text, Title } = Typography
-export function DevicesPage({ account, onSignedOut }: { account: string; onSignedOut: () => void }) {
+export function DevicesPage({ account, canChangePassword, onPasswordChanged, onSignedOut }: { account: string; canChangePassword?: boolean; onPasswordChanged: () => void; onSignedOut: () => void }) {
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false)
+  // Only an explicit true enables password change: older servers omit the field and have no route.
+  const passwordChangeAllowed = canChangePassword === true
   const [result, setResult] = useState<DeviceList>()
   const [loading, setLoading] = useState(true)
   const [loggingOut, setLoggingOut] = useState(false)
@@ -76,7 +80,7 @@ export function DevicesPage({ account, onSignedOut }: { account: string; onSigne
     <Layout.Header className="topbar product-topbar"><div className="topbar-inner"><div className="topbar-brand-group is-product"><a className="topbar-brand" href="/" aria-label="返回首页"><img className="topbar-brand-mark" src="/brand-whale.webp" alt="" width="40" height="40" /><span className="topbar-brand-copy"><Title level={3}>DeepSeek Harness Remote</Title><small>安全远程访问</small></span></a></div><div className="topbar-actions"><a className="topbar-github-link product-github-link" href="https://github.com/liguobao/dsh-harness-remote" target="_blank" rel="noreferrer" aria-label="GitHub"><GithubOutlined /> GitHub</a><ThemeToggle /><Button type="text" loading={loggingOut} onClick={() => void logout()}>退出登录</Button></div></div></Layout.Header>
     <Layout.Content className="product-content selfhost-content" id="main-content">
       <div className="app-area"><div className="workspace-view"><div className="hosts-page">
-        <header className="workspace-page-header"><div><Title level={2}>我的设备</Title><Paragraph className="selfhost-account">{account}</Paragraph></div><Space className="workspace-page-actions" wrap><Button onClick={() => void load()} loading={loading}>刷新</Button></Space></header>
+        <header className="workspace-page-header"><div><Title level={2}>我的设备</Title><Paragraph className="selfhost-account">{account}</Paragraph>{canChangePassword === false ? <Paragraph type="secondary" style={{ marginBottom: 0 }}>引导账号的密码由服务端环境变量（DSH_SERVER_PASSWORD）管理，无法在此修改。</Paragraph> : canChangePassword === undefined ? <Paragraph type="secondary" style={{ marginBottom: 0 }}>当前服务端不支持修改密码，请升级服务端。</Paragraph> : null}</div><Space className="workspace-page-actions" wrap><Button disabled={!passwordChangeAllowed} onClick={() => { if (passwordChangeAllowed) setChangePasswordOpen(true) }}>修改密码</Button><Button onClick={() => void load()} loading={loading}>刷新</Button></Space></header>
         {error && <Alert className="selfhost-error" type="error" showIcon message={error} />}
         <Card className="page-card selfhost-connection" title="服务地址"><Paragraph><Text code className="selfhost-address">{result?.serverUrl ?? '加载中…'}</Text></Paragraph><Paragraph>Host 和客户端使用此地址。</Paragraph></Card>
         <Card className="page-card hosts-list-card" title="设备状态" extra={result ? <Text type="secondary">{devices.filter(d => d.online).length} / {devices.length} 台在线</Text> : undefined}>
@@ -85,5 +89,6 @@ export function DevicesPage({ account, onSignedOut }: { account: string; onSigne
         {updated && <Paragraph className="selfhost-caption" type="secondary">更新于 {updated}</Paragraph>}
       </div></div></div>
     </Layout.Content><SiteFooter />
+    <ChangePasswordModal open={passwordChangeAllowed && changePasswordOpen} onCancel={() => setChangePasswordOpen(false)} onPasswordChanged={onPasswordChanged} />
   </>
 }

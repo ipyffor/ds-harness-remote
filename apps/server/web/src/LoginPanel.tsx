@@ -9,9 +9,10 @@ import { SiteFooter } from './SiteFooter'
 type AuthMode = 'login' | 'register'
 interface AuthFormValues { email?: string; account?: string; password: string; inviteCode?: string }
 
-export function LoginPanel({ onAuthSuccess, initialError }: { onAuthSuccess: (account: Account) => void; initialError?: string }) {
+export function LoginPanel({ onAuthSuccess, initialError, initialNotice }: { onAuthSuccess: (account: Account) => void; initialError?: string; initialNotice?: string }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(initialError ?? '')
+  const [notice, setNotice] = useState(initialNotice ?? '')
   const [mode, setMode] = useState<AuthMode>('login')
   // Fail closed: keep the signup entry hidden until the server explicitly reports registration enabled.
   const [registrationEnabled, setRegistrationEnabled] = useState(false)
@@ -25,10 +26,10 @@ export function LoginPanel({ onAuthSuccess, initialError }: { onAuthSuccess: (ac
   }, [])
   function switchMode(next: AuthMode) {
     if (loading || next === mode) return
-    setMode(next); setError(''); form.resetFields()
+    setMode(next); setError(''); setNotice(''); form.resetFields()
   }
   async function submit(values: AuthFormValues) {
-    setLoading(true); setError('')
+    setLoading(true); setError(''); setNotice('')
     try {
       const result = mode === 'login'
         ? await api<Account>('/auth/login', { email: (values.email ?? '').trim(), password: values.password })
@@ -48,6 +49,7 @@ export function LoginPanel({ onAuthSuccess, initialError }: { onAuthSuccess: (ac
           <Typography.Title level={3} className="auth-title">{mode === 'login' ? '登录' : '注册'}</Typography.Title>
           {registrationEnabled && <Segmented className="auth-mode-toggle" aria-label="登录或注册" value={mode} disabled={loading} onChange={value => switchMode(value as AuthMode)} options={[{ label: '登录', value: 'login' }, { label: '注册', value: 'register' }]} />}
         </div>
+        {notice && <Alert className="selfhost-auth-error" type="success" showIcon message={notice} />}
         {error && <Alert className="selfhost-auth-error" type="error" showIcon message={error} />}
         <Form form={form} layout="vertical" onFinish={submit} requiredMark={false} className="auth-form">
           {mode === 'login'

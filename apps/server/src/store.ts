@@ -9,6 +9,8 @@ import type { PairingSession } from './pairing.js'
 const TOKEN_SERIALIZE_CHUNK_SIZE = 512
 const TOUCH_DEBOUNCE_MS = 250
 export const MAX_ACCOUNTS = 1024
+export const PASSWORD_MIN_LENGTH = 12
+export const PASSWORD_MAX_LENGTH = 1024
 const DUMMY_SALT = 'dsh-account-verifier-dummy-salt'
 const SAFE_ERROR_NAME = /^[A-Za-z][A-Za-z0-9]{0,31}$/
 const SAFE_ERROR_CODE = /^[A-Z0-9_]{1,32}$/
@@ -37,7 +39,7 @@ export function redactPersistError(error: unknown): { errorName: string; errorCo
 }
 
 export class ApiError extends Error {
-  constructor(readonly code: string, readonly status = 400) { super(code) }
+  constructor(readonly code: string, readonly status = 400, readonly auditReason?: string) { super(code) }
 }
 export const hash = (value: string): string => createHash('sha256').update(value).digest('hex')
 export const secret = (): string => randomBytes(32).toString('base64url')
@@ -78,7 +80,7 @@ const legacyStateSchema = z.object({
   memberships: z.record(z.string(), savedMembershipSchema).optional(),
   tokens: z.record(z.string(), tokenSchema),
 })
-const stateSchema = z.object({
+export const stateSchema = z.object({
   version: z.literal(3),
   configuredAccount: z.string().min(1),
   pairingAccount: z.string().min(1).max(320),
@@ -90,6 +92,8 @@ const stateSchema = z.object({
   tokens: z.record(z.string(), tokenSchema),
 })
 const persistedStateSchema = z.union([stateSchema, legacyStateSchema])
+export type PersistedV3State = z.infer<typeof stateSchema>
+export type AccountPasswordRecord = z.infer<typeof accountRecordSchema>
 export type SavedDevice = z.infer<typeof savedDeviceSchema>
 export type SavedMembership = z.infer<typeof savedMembershipSchema>
 type SavedToken = z.infer<typeof tokenSchema>
@@ -102,6 +106,20 @@ type SaveSnapshot = {
 }
 type SaveOptions = { fromTouchTimer?: boolean }
 export type IssuedTokens = { accessToken: string; refreshToken: string; accessTokenExpiresAt: number; refreshTokenExpiresAt: number }
+
+export function createPasswordRecord(password: string): AccountPasswordRecord {
+  const salt = secret()
+  return { salt, verifier: scryptSync(password, salt, 32).toString('hex') }
+}
+
+export function verifyPasswordRecord(record: AccountPasswordRecord | undefined, password: string): boolean {
+  const actual = scryptSync(password, record?.salt ?? DUMMY_SALT, 32).toString('hex')
+  return record !== undefined && equal(actual, record.verifier)
+}
+
+export type PasswordVerification =
+  | { ok: true }
+  | { ok: false; reason: 'unknown_account' | 'wrong_password' }
 
 
 export interface PairingDeviceInput {
@@ -415,11 +433,50 @@ export class Store {
   accountCount(): number {
     return Object.keys(this.state.accounts).length
   }
-  verifyPassword(account: string, password: string): boolean {
+  verifyPasswordDetailed(account: string, password: string): PasswordVerification {
     const key = normalizeAccount(account)
     const record = Object.hasOwn(this.state.accounts, key) ? this.state.accounts[key] : undefined
-    const actual = scryptSync(password, record?.salt ?? DUMMY_SALT, 32).toString('hex')
-    return record !== undefined && equal(actual, record.verifier)
+    if (!verifyPasswordRecord(record, password)) {
+      return { ok: false, reason: record === undefined ? 'unknown_account' : 'wrong_password' }
+    }
+    return { ok: true }
+  }
+  verifyPassword(account: string, password: string): boolean {
+    return this.verifyPasswordDetailed(account, password).ok
+  }
+  async changePassword(account: string, currentPassword: string, newPassword: string): Promise<{ revokedDeviceIds: string[] }> {
+    return this.enqueue(async () => {
+      const key = normalizeAccount(account)
+      if (key === this.account) throw new ApiError('ACCOUNT_MANAGED_BY_ENV', 403)
+      if (typeof newPassword !== 'string' || newPassword.length < PASSWORD_MIN_LENGTH || newPassword.length > PASSWORD_MAX_LENGTH) {
+        throw new ApiError('INVALID_MESSAGE', 400)
+      }
+      const verification = this.verifyPasswordDetailed(key, currentPassword)
+      if (!verification.ok) throw new ApiError('CURRENT_PASSWORD_INVALID', 400, verification.reason)
+      if (newPassword === currentPassword) throw new ApiError('PASSWORD_UNCHANGED', 400)
+      const accounts = { ...this.state.accounts, [key]: createPasswordRecord(newPassword) }
+      const tokens: Record<string, SavedToken> = {}
+      const revokedDeviceIds = new Set<string>()
+      for (const [tokenKey, token] of Object.entries(this.state.tokens)) {
+        const device = this.getRaw(token.deviceId)
+        if (device?.ownerAccount && normalizeAccount(device.ownerAccount) === key) {
+          revokedDeviceIds.add(token.deviceId)
+          continue
+        }
+        tokens[tokenKey] = token
+      }
+      await this.save({ accounts, tokens })
+      this.state.accounts = accounts
+      this.state.tokens = tokens
+      for (const deviceId of revokedDeviceIds) {
+        try {
+          this.onInvalidate(deviceId)
+        } catch {
+          // Persistence already succeeded; keep trying the remaining devices.
+        }
+      }
+      return { revokedDeviceIds: [...revokedDeviceIds] }
+    })
   }
   async createAccount(account: string, password: string): Promise<void> {
     return this.enqueue(async () => {
