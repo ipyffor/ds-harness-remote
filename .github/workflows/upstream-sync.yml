@@ -21,6 +21,18 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9.15.4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.22.3
+          cache: pnpm
 
       - name: Merge upstream main
         id: merge
@@ -29,49 +41,348 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -f /tmp/upstream-sync-conflicts.txt /tmp/upstream-sync-ai.log /tmp/upstream-sync-failure-reported
+          origin_main_sha="$(git rev-parse origin/main)"
+          echo "origin_main_sha=${origin_main_sha}" >> "$GITHUB_OUTPUT"
           git remote add upstream https://github.com/liguobao/ds-harness-remote.git
           git fetch upstream main
           if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            echo "status=up-to-date" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if git merge --no-edit upstream/main; then
-            git push origin HEAD:main
-            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            echo "status=merged" >> "$GITHUB_OUTPUT"
           else
             git diff --name-only --diff-filter=U > /tmp/upstream-sync-conflicts.txt || true
-            git merge --abort || true
             if [ -s /tmp/upstream-sync-conflicts.txt ]; then
-              echo "conflict=true" >> "$GITHUB_OUTPUT"
+              # Keep the conflicted merge state for the AI resolution step.
+              echo "status=conflict" >> "$GITHUB_OUTPUT"
             else
-              echo "conflict=false" >> "$GITHUB_OUTPUT"
+              git merge --abort || true
+              echo "status=merge-failed" >> "$GITHUB_OUTPUT"
               exit 1
             fi
           fi
 
-      - name: Report merge conflict
-        if: steps.merge.outputs.conflict == 'true'
+      - name: Push merged upstream
+        id: push_merged
+        if: steps.merge.outputs.status == 'merged'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MAIN_SHA: ${{ steps.merge.outputs.origin_main_sha }}
+        run: |
+          set -euo pipefail
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          current_main_sha="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$current_main_sha" != "$EXPECTED_MAIN_SHA" ]; then
+            echo "::error title=Upstream sync::origin/main changed during the sync run"
+            exit 1
+          fi
+          git push origin HEAD:main
+          merge_sha="$(git rev-parse HEAD)"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo '## Upstream sync merged'
+            echo
+            echo '上游改动已无冲突合并并推送到 `origin/main`。'
+            echo
+            echo "- Merge commit：\`${merge_sha}\`"
+            echo
+            echo "[查看运行](${run_url})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check AI resolution configuration
+        id: ai_config
+        if: steps.merge.outputs.status == 'conflict'
+        shell: bash
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          UPSTREAM_SYNC_MODEL: ${{ vars.UPSTREAM_SYNC_MODEL }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${OPENAI_API_KEY:-}" ] || missing+=("Secret \`OPENAI_API_KEY\`")
+          [ -n "${OPENAI_BASE_URL:-}" ] || missing+=("Variable \`OPENAI_BASE_URL\`（OpenAI 兼容网关的 base URL，例如 https://<host>/v1）")
+          [ -n "${UPSTREAM_SYNC_MODEL:-}" ] || missing+=("Variable \`UPSTREAM_SYNC_MODEL\`（网关的 model id，可包含 \`/\`）")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            {
+              echo '## Upstream sync conflict: AI 自动解决尚未配置'
+              echo
+              echo '自动合并上游遇到冲突，但 AI 解决冲突所需的仓库配置不完整，未调用 AI。'
+              echo
+              echo '缺少：'
+              for item in "${missing[@]}"; do
+                echo "- ${item}"
+              done
+              echo
+              echo '请在仓库 Settings → Secrets and variables → Actions 中配置，然后重新运行本 workflow：'
+              echo '- Secret：`OPENAI_API_KEY`（必需，绝不记录到日志）'
+              echo '- Variable：`OPENAI_BASE_URL`（必需，按原样传给 OpenAI 兼容 provider 的 base URL，例如 https://<host>/v1）'
+              echo '- Variable：`UPSTREAM_SYNC_MODEL`（必需，网关的 model id，可包含 `/`）'
+              echo
+              echo '冲突文件：'
+              echo '```'
+              cat /tmp/upstream-sync-conflicts.txt
+              echo '```'
+              echo
+              echo "[查看运行](${run_url})"
+            } >> "$GITHUB_STEP_SUMMARY"
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              echo "::error title=Upstream sync conflict::${file}"
+            done < /tmp/upstream-sync-conflicts.txt
+            touch /tmp/upstream-sync-failure-reported
+            git merge --abort || true
+            exit 1
+          fi
+
+      - name: Install opencode CLI
+        id: install_opencode
+        if: steps.merge.outputs.status == 'conflict'
+        shell: bash
+        env:
+          OPENCODE_VERSION: "1.19.6"
+        run: |
+          set -euo pipefail
+          prefix="${RUNNER_TEMP}/opencode"
+          mkdir -p "$prefix"
+          npm install --prefix "$prefix" --no-audit --no-fund --loglevel=error "opencode-ai@${OPENCODE_VERSION}"
+          "${prefix}/node_modules/.bin/opencode" --version
+
+      - name: Install dependencies before AI resolution
+        id: install_deps
+        if: steps.merge.outputs.status == 'conflict'
         shell: bash
         run: |
           set -euo pipefail
-          run="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if grep -qx 'pnpm-lock.yaml' /tmp/upstream-sync-conflicts.txt; then
+            echo 'pnpm-lock.yaml 冲突，跳过 AI 之前的冻结安装，由 AI 解决后在验证阶段重新安装。'
+            exit 0
+          fi
+          pnpm install --frozen-lockfile
+
+      - name: Resolve merge conflicts with opencode
+        id: resolve
+        if: steps.merge.outputs.status == 'conflict'
+        shell: bash
+        timeout-minutes: 30
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          UPSTREAM_SYNC_MODEL: ${{ vars.UPSTREAM_SYNC_MODEL }}
+          OPENCODE_BIN: ${{ runner.temp }}/opencode/node_modules/.bin/opencode
+          OPENCODE_DISABLE_AUTOUPDATE: "1"
+          OPENCODE_DISABLE_MODELS_FETCH: "1"
+          OPENCODE_DISABLE_PROJECT_CONFIG: "1"
+        run: |
+          set -euo pipefail
+          if [ ! -x "$OPENCODE_BIN" ]; then
+            echo "::error title=Upstream sync::opencode CLI not found at ${OPENCODE_BIN}"
+            exit 1
+          fi
+          config_dir="${RUNNER_TEMP}/opencode-config"
+          mkdir -p "$config_dir"
+          config_path="${config_dir}/opencode.json"
+          CONFIG_PATH="$config_path" python3 - <<'PY'
+          import json
+          import os
+
+          model_id = os.environ["UPSTREAM_SYNC_MODEL"]
+          config = {
+              "$schema": "https://opencode.ai/config.json",
+              "provider": {
+                  "upstream": {
+                      "npm": "@ai-sdk/openai-compatible",
+                      "name": "Upstream sync gateway",
+                      "options": {
+                          "baseURL": os.environ["OPENAI_BASE_URL"],
+                          "apiKey": "{env:OPENAI_API_KEY}",
+                      },
+                      "models": {
+                          # Map a fixed alias to the gateway model id. The id may contain "/".
+                          "sync-model": {"id": model_id, "name": model_id},
+                      },
+                  }
+              },
+              "model": "upstream/sync-model",
+          }
+          with open(os.environ["CONFIG_PATH"], "w", encoding="utf-8") as handle:
+              json.dump(config, handle, ensure_ascii=False, indent=2)
+              handle.write("\n")
+          PY
+          export OPENCODE_CONFIG="$config_path"
+          export XDG_DATA_HOME="${RUNNER_TEMP}/opencode-data"
+          export XDG_CONFIG_HOME="${RUNNER_TEMP}/opencode-xdg-config"
+          export XDG_CACHE_HOME="${RUNNER_TEMP}/opencode-cache"
+          export XDG_STATE_HOME="${RUNNER_TEMP}/opencode-state"
+          prompt_file="${RUNNER_TEMP}/upstream-sync-prompt.txt"
           {
-            echo '## Upstream sync conflict'
+            cat <<'PROMPT'
+          你正在仓库根目录自动解决 `git merge upstream/main` 产生的合并冲突。
+
+          本仓库是 liguobao/ds-harness-remote 的 fork，仅用于同步上游。fork 的自用改动包括多账号、改密/离线重置/认证审计、远程会话聚合等。解决冲突时必须保留 fork 的这些功能与既有行为，同时正确吸收上游的新语义与改动；不要简单选择某一侧。开始前先阅读仓库根目录的 AGENTS.md 与相关文档，并遵守其中的约束。
+
+          要求：
+          1. 不得删除或跳过测试，不得放宽检查，不得修改 CI 配置或测试来让检查通过。
+          2. `packages/plugin/dist/*` 下的冲突不要手工编辑：先解决对应的源代码冲突，解决完成后运行 `pnpm --filter ./packages/plugin build` 重新生成产物（必要时先把冲突产物 checkout 为占位，构建后再由新产物覆盖）。
+          3. 如果 `pnpm-lock.yaml` 有冲突，请以各 `package.json` 为准解决；解决后可自行运行 `pnpm install --frozen-lockfile` 以继续处理产物或检查，验证阶段也会重新运行它。
+          4. 解决完所有冲突后运行 `git add -A` 暂存，但不要执行 `git commit`，也不要 `git push`。
+          5. 如果某个冲突确实无法在不破坏 fork 功能的前提下解决，请做最小必要的改动并在最终回复中说明。
+          6. 不要留下临时或调试文件，不要做与解决冲突无关的改动。
+
+          当前冲突文件：
+          PROMPT
             echo
-            echo '自动合并上游 liguobao/ds-harness-remote 失败，需要手动解决冲突以保留本地修改。'
+            echo '```'
+            cat /tmp/upstream-sync-conflicts.txt
+            echo '```'
+          } > "$prompt_file"
+          log_file=/tmp/upstream-sync-ai.log
+          workspace="${GITHUB_WORKSPACE:-$PWD}"
+          "$OPENCODE_BIN" run \
+            --auto \
+            --model upstream/sync-model \
+            --dir "$workspace" \
+            "$(cat "$prompt_file")" 2>&1 | tee "$log_file"
+          git add -A
+
+      - name: Verify AI-resolved merge
+        id: verify
+        if: steps.merge.outputs.status == 'conflict'
+        shell: bash
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter ./packages/plugin build
+          git add -A
+          if [ -n "$(git ls-files -u)" ]; then
+            echo '::error title=Upstream sync::merge still has unmerged entries'
+            git ls-files -u >&2
+            exit 1
+          fi
+          marker_regex='^(<<<<<<<|>>>>>>>)( |$)|^=======$'
+          marker_found=0
+          while IFS= read -r -d '' changed_file; do
+            if [ -f "$changed_file" ] && grep -I -n -E "$marker_regex" -- "$changed_file"; then
+              echo "::error title=Upstream sync::conflict markers remain in ${changed_file}"
+              marker_found=1
+            fi
+          done < <(git diff --cached --name-only -z)
+          if [ "$marker_found" -ne 0 ]; then
+            exit 1
+          fi
+          pnpm -r check
+          pnpm --filter ./apps/server test
+          pnpm --filter ./packages/plugin test
+          node scripts/verify-dsh-plugin.mjs
+          node scripts/check-repository-contracts.mjs
+          if ! git rev-parse --verify --quiet MERGE_HEAD >/dev/null; then
+            echo '::error title=Upstream sync::MERGE_HEAD is missing; refusing to create a non-merge commit'
+            exit 1
+          fi
+          git commit --no-edit
+          echo "merge_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Push AI-resolved merge
+        id: push_resolved
+        if: steps.merge.outputs.status == 'conflict' && steps.verify.outputs.merge_sha != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MAIN_SHA: ${{ steps.merge.outputs.origin_main_sha }}
+          UPSTREAM_SYNC_MODEL: ${{ vars.UPSTREAM_SYNC_MODEL }}
+        run: |
+          set -euo pipefail
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          current_main_sha="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$current_main_sha" != "$EXPECTED_MAIN_SHA" ]; then
+            echo "::error title=Upstream sync::origin/main changed during AI conflict resolution"
+            exit 1
+          fi
+          git push origin HEAD:main
+          merge_sha="$(git rev-parse HEAD)"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo '## Upstream sync conflict resolved'
             echo
-            echo '冲突文件：'
+            echo 'AI 已自动解决上游合并冲突、通过验证并推送到 `origin/main`。'
+            echo
+            echo "- 模型：\`${UPSTREAM_SYNC_MODEL}\`"
+            echo "- Merge commit：\`${merge_sha}\`"
+            echo '- 冲突文件：'
             echo '```'
             cat /tmp/upstream-sync-conflicts.txt
             echo '```'
             echo
-            echo "[查看运行](${run})"
+            echo "[查看运行](${run_url})"
           } >> "$GITHUB_STEP_SUMMARY"
-          while IFS= read -r file; do
-            [ -n "$file" ] || continue
-            echo "::error title=Upstream sync conflict::${file}"
-          done < /tmp/upstream-sync-conflicts.txt
 
-      - name: Fail on merge conflict
-        if: steps.merge.outputs.conflict == 'true'
-        run: exit 1
+      - name: Report failure and abort merge
+        if: failure()
+        shell: bash
+        env:
+          MERGE_OUTCOME: ${{ steps.merge.outcome }}
+          PUSH_MERGED_OUTCOME: ${{ steps.push_merged.outcome }}
+          AI_CONFIG_OUTCOME: ${{ steps.ai_config.outcome }}
+          INSTALL_OPENCODE_OUTCOME: ${{ steps.install_opencode.outcome }}
+          INSTALL_DEPS_OUTCOME: ${{ steps.install_deps.outcome }}
+          RESOLVE_OUTCOME: ${{ steps.resolve.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          PUSH_RESOLVED_OUTCOME: ${{ steps.push_resolved.outcome }}
+        run: |
+          set -uo pipefail
+          git merge --abort || true
+          if [ -f /tmp/upstream-sync-failure-reported ]; then
+            exit 1
+          fi
+          failed_steps=()
+          while IFS= read -r entry; do
+            step_name="${entry%%|*}"
+            step_outcome="${entry#*|}"
+            if [ "$step_outcome" = "failure" ]; then
+              failed_steps+=("$step_name")
+            fi
+          done <<EOF
+          Merge upstream main|${MERGE_OUTCOME:-}
+          Push merged upstream|${PUSH_MERGED_OUTCOME:-}
+          Check AI resolution configuration|${AI_CONFIG_OUTCOME:-}
+          Install opencode CLI|${INSTALL_OPENCODE_OUTCOME:-}
+          Install dependencies before AI resolution|${INSTALL_DEPS_OUTCOME:-}
+          Resolve merge conflicts with opencode|${RESOLVE_OUTCOME:-}
+          Verify AI-resolved merge|${VERIFY_OUTCOME:-}
+          Push AI-resolved merge|${PUSH_RESOLVED_OUTCOME:-}
+          EOF
+          run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}"
+          {
+            echo '## Upstream sync failed'
+            echo
+            echo '上游同步流程失败（具体原因见上方失败步骤的日志）。若失败发生在推送前，则没有推送任何内容。'
+            echo
+            if [ "${#failed_steps[@]}" -gt 0 ]; then
+              echo '失败步骤：'
+              for name in "${failed_steps[@]}"; do
+                echo "- ${name}"
+              done
+              echo
+            fi
+            if [ -s /tmp/upstream-sync-conflicts.txt ]; then
+              echo '冲突文件：'
+              echo '```'
+              cat /tmp/upstream-sync-conflicts.txt
+              echo '```'
+              echo
+            fi
+            if [ -s /tmp/upstream-sync-ai.log ]; then
+              echo 'AI 日志尾部：'
+              echo '```'
+              tail -n 60 /tmp/upstream-sync-ai.log
+              echo '```'
+              echo
+            fi
+            echo "[查看运行](${run_url})"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          exit 1
