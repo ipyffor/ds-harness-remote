@@ -9,6 +9,8 @@ import {
 } from '@ds-harness-remote/crypto'
 import {
   AGENT_SHARE_CAPABILITY,
+  AGENT_SHARE_CLOSE_CAPABILITY,
+  agentShareClosedSchema,
   AGENT_SHARE_SCOPE,
   agentShareLeaseSchema,
   ATTENTION_SIGNAL_CAPABILITY,
@@ -95,6 +97,7 @@ interface PendingTunnel {
   connectionId: string
   membershipId?: string
   share?: AgentShareLease
+  shareCloseTimer?: ReturnType<typeof setTimeout>
   peer: TrustedPeer | Pick<TrustedPeer, 'deviceId' | 'publicKey'>
   preferredTransports: ConnectIncomingPayload['preferredTransports']
   noise: NoiseIkSession
@@ -343,7 +346,7 @@ export class HostServerConnection {
     const offeredCapabilities = this.rtcFactoryProvider === undefined || this.config.forceRelay
       ? [RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, 'transport.relay', 'transport.relay.attach', ...this.hostCapabilities()]
       : [FAST_LAN_CAPABILITY, ICE_PREFETCH_CAPABILITY, WEBRTC_RESUME_CAPABILITY, RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, 'transport.lan', 'transport.p2p', 'transport.turn', 'transport.relay', 'transport.relay.attach', ...this.hostCapabilities()]
-    offeredCapabilities.push(AGENT_SHARE_CAPABILITY)
+    offeredCapabilities.push(AGENT_SHARE_CAPABILITY, AGENT_SHARE_CLOSE_CAPABILITY)
     const recoveryTickets = [...this.tunnels.values()].flatMap(tunnel => tunnel.lease?.recoveryTicket() ?? []).slice(0, 64)
     let socket: WebSocketLike
     try { socket = this.createWebSocket(websocketUrl(gatewayBaseUrl)) }
@@ -768,6 +771,13 @@ export class HostServerConnection {
       this.sendControl('pong', { nonce })
       return
     }
+    if (frame.type === 'agent-share.closed') {
+      const { connectionId } = agentShareClosedSchema.parse(frame.payload)
+      if (this.negotiatedCapabilities.includes(AGENT_SHARE_CLOSE_CAPABILITY) && this.tunnels.get(connectionId)?.share) {
+        await this.dropTunnel(connectionId)
+      }
+      return
+    }
     if (frame.type === 'agent-share.lease') {
       const lease = agentShareLeaseSchema.parse(frame.payload)
       this.tunnels.get(lease.connectionId)?.share?.renew(lease.grantId, lease.leaseExpiresAt, frame.timestamp)
@@ -1060,6 +1070,7 @@ export class HostServerConnection {
       if (this.tunnels.get(tunnel.connectionId) !== tunnel) return
       this.notifyTunnelClosed(tunnel)
       this.tunnels.delete(tunnel.connectionId)
+      clearTimeout(tunnel.shareCloseTimer)
       tunnel.share?.stop()
       tunnel.lease?.stop()
       try {
@@ -1344,9 +1355,7 @@ export class HostServerConnection {
     })
     tunnel.rtc = rtc
     rtc.onMessage(data => tunnel.channel?.receive(undefined, data))
-    rtc.onClose(() => {
-      void this.handleRtcFailed(tunnel, rtc, new RtcConnectError('RTC_CLOSED', 'WebRTC data channel closed.'))
-    })
+    rtc.onClose(() => this.handleRtcClosed(tunnel, rtc))
     rtc.onError(error => {
       void this.handleRtcFailed(tunnel, rtc, error)
     })
@@ -1560,6 +1569,18 @@ export class HostServerConnection {
       })
       void this.dropTunnel(tunnel.connectionId, 'SECURE_CHANNEL_FAILED')
     })
+  }
+
+  private handleRtcClosed(tunnel: PendingTunnel, rtc: RtcDataChannelTransport): void {
+    if (this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.rtc !== rtc) return
+    const failed = () => {
+      void this.handleRtcFailed(tunnel, rtc, new RtcConnectError('RTC_CLOSED', 'WebRTC data channel closed.'))
+    }
+    // Direct SCTP shutdown can beat the gateway's close notification. Only
+    // defer a bare close, never an explicit RTC error or grant revocation.
+    if (tunnel.share && this.negotiatedCapabilities.includes(AGENT_SHARE_CLOSE_CAPABILITY)) {
+      tunnel.shareCloseTimer ??= setTimeout(failed, 1_000)
+    } else failed()
   }
 
   private async handleRtcFailed(
@@ -1844,6 +1865,7 @@ export class HostServerConnection {
     this.tunnels.clear()
     await Promise.all(tunnels.map(async tunnel => {
       tunnel.iceRequest?.controller.abort()
+      clearTimeout(tunnel.shareCloseTimer)
       tunnel.share?.stop()
       tunnel.lease?.stop()
       tunnel.abortDataSocketOpen?.()
@@ -1868,6 +1890,7 @@ export class HostServerConnection {
     if (tunnel === undefined) return
     this.notifyTunnelClosed(tunnel)
     this.tunnels.delete(connectionId)
+    clearTimeout(tunnel.shareCloseTimer)
     tunnel.iceRequest?.controller.abort()
     tunnel.share?.stop()
     tunnel.lease?.stop()

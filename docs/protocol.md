@@ -404,6 +404,8 @@ Host 仅在该 connectionId 内使用网关提供的 Client 公钥，Client 以 
 
 网关持续重验，向 Host 发送 `agent-share.lease`，载荷为 `{connectionId,grantId,leaseExpiresAt}`。仅匹配的未到期连接可续租，网关约每 60 秒续租，单次最长 180 秒，且不超过授权到期时间。Host 同时检查网关帧时间、绝对到期时间和本地单调时钟。普通同账号连接的恢复租约及心跳不变。控制连接断开、租期届满或收到指向该连接的 `error`（`AGENT_SHARE_REVOKED`、`retryable:false`）立即关闭流和底层传输。禁止恢复票据、离线保活和重放，新连接必须重新授权，失效授权返回 `AGENT_SHARE_FORBIDDEN`。
 
+分享专用 Client 正常关闭 WebSocket 时使用 1000，包括主动取消尚未完成协商的并行备用连接。网关记录 `CONNECTION_CLOSED`，向协商了 `agent-share.close.v1` 的 Host 发送 `agent-share.closed`，载荷为 `{connectionId}`。Host 只释放对应分享隧道，保持控制连接和分享授权。旧 Host 继续通过原有错误帧释放隧道。网关在 5 秒内丢弃原 Host 控制连接发给原 Client 的同一连接的迟到连接应答、信令应答、ICE、握手、Relay 和传输选择帧。已建立的分享直连正常退出时，Client 先结束应用收发和控制连接，等待 Host 关闭 RTC，1 秒后仍未关闭则本地释放。协商此能力后，分享数据通道先关闭时 Host 最多等 1 秒接收网关通知。超时按断线处理，显式 RTC 错误和授权撤销立即处理。
+
 ## 10. Control Channel
 
 ### 10.1 WebSocket
@@ -1624,7 +1626,7 @@ Host 声明 `agent.acp.fork.message.v1` 时，`session/fork` 支持可选参数 
 `antigravity` 后端将其映射为上游 `_meta.jetbrains.air.fork.messageId` 精确按轮次分叉；不支持的后端收到 `messageId`
 时必须 fail-closed 返回 `METHOD_NOT_ALLOWED`，不得静默退回整会话分叉。
 
-OpenCode 原生归档要求 `agent.acp.opencode.archive.v1`。`dsh/sessionArchive` 的严格参数
+OpenCode 原生归档要求 `agent.acp.opencode.archive.v1`，仅在已就绪的适配器有私有原生 API 时通告。`dsh/sessionArchive` 的严格参数
 为 `{ backend: "opencode", sessionId: nativeId }`，不接受 Client cwd、URL 或附加 payload。
 Host 按 CLI 帮助中的参数能力决定是否启动私有 HTTP listener；不支持网络参数的 ACP
 构建仍可通过 stdio 提供会话列表、历史和对话。此时归档返回 `OPENCODE_ARCHIVE_UNAVAILABLE`，
@@ -1684,6 +1686,8 @@ Host 声明 `agent.acp.session.tools.v1` 后，Remote Tools 可将已发现的 A
 `dsh/sessionList` 接受可选 `offset`（0–100000），传入时返回当前目录页的 `items` 和 `hasMore`。
 `dsh/sessionStatus` 接收显式 `backend`、原生 `sessionId` 与 `workspacePath`，根据 Host 已创建或从后端目录验证的会话根核对路径，再返回 `{ status }`（`idle`、`running`、`needs_user_input`）。查询不认领会话。
 `session/prompt`、`session/cancel` 和 `dsh/sessionHistory` 可携带同样的 backend 和 workspacePath 约束。路径必须等于经 Host realpath 校验的会话根，历史读取兼容带后端前缀的 sessionId。Host 保留原连接归属、审批和中断边界，向上游发送前移除 workspacePath。ACP 工具使用原有 `session/new` 和文字 Prompt，一次操作使用一个本机内存去重的 operationId。
+
+OpenCode 目录在没有置顶项时显式返回 `pinnedSessionIds: []`。OpenCode 历史中，只有可关联到真实终态的轮次才发出 `turn/end`，其余保留 `step/end`。会话当前运行状态以 `running` 为准。
 
 Host 声明 `agent.acp.history.page.v1` 时，`dsh/sessionHistory` 支持可选分页参数 `beforeSeq`
 （非负安全整数）与 `maxMessages`（`1..200`，默认 60）：Host 按最近可见消息与完整工具调用对
