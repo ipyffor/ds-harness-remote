@@ -590,7 +590,7 @@ server changed       → NO_SERVER（切换到该 Server 独立的本地状态�
 
 ## 最小自部署 Server
 
-本仓库 `apps/server` 提供账号密码与受控注册、普通账号改密、设备注册/自有角色注册、刷新、设备详情、Control、WebRTC signaling/TURN credential 与 Relay API 子集。部署方引导账号来自 `DSH_SERVER_ACCOUNT`，密码来自 `DSH_SERVER_PASSWORD`；设置 `DSH_SERVER_REGISTRATION_CODE` 可开启部署级可复用的邀请码注册，默认关闭。WebRTC 的 STUN/TURN 由 `DSH_SERVER_STUN_URLS` / `DSH_SERVER_TURN_URLS` / `DSH_SERVER_TURN_SECRET` 配置，留空时保持 Relay-only。
+本仓库 `apps/server` 提供账号密码与受控注册、普通账号改密、设备注册/自有角色注册、刷新、设备详情、Control、WebRTC signaling/TURN credential 与 Relay API 子集。部署方引导账号来自 `DSH_SERVER_ACCOUNT`，密码来自 `DSH_SERVER_PASSWORD`；设置 `DSH_SERVER_REGISTRATION_CODE` 可开启部署级可复用的邀请码注册，默认关闭。WebRTC 的 STUN/TURN 由 `DSH_SERVER_STUN_URLS` / `DSH_SERVER_TURN_URLS` / `DSH_SERVER_TURN_SECRET` 配置，留空时仅使用 host candidate，设置 `DSH_SERVER_WEBRTC_ENABLED=0` 可在 `/ws/v1/connect` 禁用服务端 WebRTC 协调（完整禁止带内 WebRTC 升级还需 Host 插件或客户端配套支持）。
 
 每个账号的设备归属与配对相互隔离，同一 IP 的注册和登录均受限流。状态文件升级至 v3，升级前需停服并备份数据卷；`configuredAccount` 与 `DSH_SERVER_ACCOUNT` 不一致时 Server 启动失败且不改写文件。普通账号登录后可自助改密；改密以状态持久化为提交点，提交后的会话/Cookie 清理与设备断连逐项 best-effort，不回滚、不改变成功响应。引导账号密码由 `DSH_SERVER_PASSWORD` 管理，在线改密返回 `403 ACCOUNT_MANAGED_BY_ENV`，修改环境变量并重启后才会更新。修改引导密码只更新该账号、撤销该账号设备令牌，并清除全部待处理配对（部署级配对密钥随之变化），其他账号不受影响。忘记普通账号密码时须停服后使用本地 `reset-password` CLI；CLI 的 `DSH_SERVER_ACCOUNT` 与状态 `configuredAccount` 归一化后必须一致，否则拒绝且不备份、不改状态、不写审计；CLI 以状态判定并拒绝引导账号。Server 运行期间持有 `<DSH_SERVER_DATA_FILE>.lock`；锁以完整 0600 临时文件 + 硬链接原子发布，释放校验 token；仅有效死锁可在取得 `.lock.reclaim` 守卫并复核后回收，空/不可读锁与陈旧或不可读守卫 fail-closed。跨 Docker PID namespace 不得仅凭 PID 自动回收，须确认 Server 停止且无进程使用状态文件后人工处理遗留锁和守卫。离线重置在状态原子写回成功后才写审计；审计失败仅告警且仍退出 0。配置自定义 Server 地址后选择账号密码登录。
 
@@ -599,3 +599,63 @@ server changed       → NO_SERVER（切换到该 Server 独立的本地状态�
 ## Device pairing v1
 
 扫码配对是独立的设备授权入口，电脑本机确认和手机接入要求统一维护在[设备配对协议](device-pairing-v1.md)。Host 接入时按 discovery 能力判断是否提供该入口，不复制另一套 API 或状态定义。
+
+## 第三方插件双向二进制流
+
+Host 插件在自己的 Cordis 上下文中注册处理函数。以下示例假定插件包名为 `notes`，两端分别注入 `dsHarnessRemote`、`dsHarnessRemoteClient` 服务。类型从 `ds-harness-remote` 导入，运行时无需再加载一份 Remote。
+
+```ts
+import type { Context } from '@deepseek-ai/cordis'
+import type { PluginStreamHost, PluginStreamClient } from 'ds-harness-remote'
+
+function register(ctx: Context, host: PluginStreamHost) {
+  return host.registerPluginStream(ctx, 'notes/sync', async (stream, peerDeviceId) => {
+    // peerDeviceId 来自当前认证连接。需要更细的业务权限时在这里检查。
+    for (;;) {
+      const chunk = await stream.read()
+      if (chunk === null) return
+      await stream.write(chunk)
+    }
+  })
+}
+
+async function exchange(ctx: Context, client: PluginStreamClient, deviceId: string, signal: AbortSignal) {
+  const stream = await client.openPluginStream(ctx, deviceId, 'notes', 'notes/sync', signal)
+  try {
+    await stream.write(Uint8Array.of(0, 255))
+    return await stream.read()
+  } finally {
+    stream.close()
+  }
+}
+```
+
+在 Host 本机「第三方插件授权」中单独开启 `notes · stream notes/sync`。注册返回注销函数，插件卸载时也会注销。Client 必须指定目标 Host 的设备 ID。旧版本缺少服务方法或能力时提示升级，不得改用当前选中设备、通用 RPC 或其他传输。
+
+每个方向同时只允许一次读和一次写，写入按读取进度推进。一次大写入可拆成多块，业务消息边界由插件定义。持续双向传输时独立运行读写循环，避免双方同时等待大写入完成。读到 `null` 表示关闭，未完成的写入可能失败。处理函数退出、取消、注销、撤权或连接关闭都会终止流。监听 `stream.signal` 释放插件自有资源，禁止自动重发未确认数据。
+
+## 跨账号 Agent 分享
+
+Server 端要求见[协议 §9.1](protocol.md#91-跨账号-agent-分享可选)。先在 Host 安装并启用提供端插件，在「第三方插件授权」中允许 `dsh-agent-share · stream dsh-agent-share/sshDevice`。分享者用 Host 服务，接收者用另一账号下已登录的 Client 服务。类型从 `ds-harness-remote` 导入。
+
+| Cordis 服务方法 | 本机控制方法 | 结果 |
+| --- | --- | --- |
+| `dsHarnessRemote.createAgentShareInvite()` | `agentShare.invite` | 一次性码和过期时间 |
+| `dsHarnessRemoteClient.acceptAgentShareInvite(code)` | `agentShare.accept`，payload 为 `{code}` | 绑定本机 Client 的 Grant |
+| `dsHarnessRemote.createdAgentShares()` | `agentShare.created` | 本 Host 的有效授权数组 |
+| `dsHarnessRemoteClient.receivedAgentShares()` | `agentShare.received` | 本 Client 的有效授权数组 |
+
+本机控制使用现有 loopback `POST /ds-harness-remote/{方法}` 和 client-request 信封。请仅向预期接收者传递邀请码，超时先查授权列表。撤销在 Server 管理页操作。
+
+```ts
+import type { Context } from '@deepseek-ai/cordis'
+import type { AgentShareClient } from 'ds-harness-remote'
+
+async function openSharedAgent(ctx: Context, client: AgentShareClient, hostId: string, signal: AbortSignal) {
+  const host = (await client.devices(signal)).find(d => d.deviceId === hostId && d.authorization === 'agent-share')
+  if (!host?.online) throw new Error('Shared Host unavailable')
+  return client.openPluginStream(ctx, host.deviceId, 'dsh-agent-share', 'dsh-agent-share/sshDevice', signal)
+}
+```
+
+`devices()` 兼容同账号设备，分享条目有 `grantId`、`expiresAt`，无 membershipId。普通工作区、模型借用和 Remote Tools 不使用分享条目。流关闭后释放本机资源，禁止自动重放 SSH 输入。

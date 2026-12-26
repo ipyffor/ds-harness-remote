@@ -83,6 +83,7 @@ export type CloseHandler = (options?: { retryable: boolean; rediscoverGateway?: 
 type RemoteHarnessClient = HarnessAlphaClient
 
 export interface AndroidConnectionOptions {
+  fastLan?: boolean
   /** Process-local counter only, unrelated to device or connection IDs. */
   generation?: number
   onFollowInterrupted?: (matches: (sessionId: string) => boolean) => void
@@ -135,6 +136,8 @@ export class AndroidRemoteConnection {
   private unsubscribeArchived?: () => void
   private onOpencodeArchived?: (sessionId: string) => void
   private muxHandler?: MuxFrameHandler
+  private initialNetworkDetails?: ConnectionNetworkDetails
+  getInitialNetworkDetails() { return this.initialNetworkDetails }
   private transport?: AdaptiveTransport
   private secureChannel?: SecureTransport
   private relayUpgrade?: RelayUpgrade
@@ -196,6 +199,7 @@ export class AndroidRemoteConnection {
     const createTransport = () => new AdaptiveTransport(websocketUrl(baseUrl), {
       role: 'client',
       rtcFactory: nativeRtcFactory(),
+      fastLan: options.fastLan,
       deviceId: identity.deviceId,
       accessToken,
       refreshAccessToken: options.refreshAccessToken,
@@ -338,19 +342,29 @@ export class AndroidRemoteConnection {
       // second relay-only connection doubled every fallback into two full
       // handshakes and added 10s+ to mobile connections.
       const core = await connectCore()
+      const totalMs = Date.now() - startedAt
       advance('path')
       const initialDetails = typeof this.transport?.connectionDetails === 'function'
         ? await this.transport.connectionDetails().catch(() => undefined)
         : undefined
+      if (attempt !== this.connectionAttempt || this.core !== core) throw new Error('The connection attempt was superseded.')
+      this.initialNetworkDetails = initialDetails
+      connectionLog('handshake', { ...dial, ...initialDetails?.timings, totalMs, fastLan: initialDetails?.fastLan })
       this.pushWakeSupported = Array.isArray(initialDetails?.negotiatedCapabilities)
         && initialDetails.negotiatedCapabilities.includes(PUSH_WAKE_CAPABILITY)
       advance('capabilities')
       const features = await probeRemoteHostFeatures(core, host.clientVersion)
       advance('subscriptions')
       if (attempt !== this.connectionAttempt || this.core !== core) throw new Error('The connection attempt was superseded.')
+      const serverAllowsWebRtc = initialDetails === undefined
+        || (initialDetails.webRtcEnabled !== false && (
+          initialDetails.negotiatedCapabilities.includes('transport.lan')
+          || initialDetails.negotiatedCapabilities.includes('transport.p2p')
+          || initialDetails.negotiatedCapabilities.includes('transport.turn')
+        ))
       // Only Relay fallback needs an in-band upgrade. Initial WebRTC legs use
       // unsequenced framing and must not enter the sequenced upgrade path.
-      if ((wantDirectUpgrade || options.deferredUpgrade) && rtcFactory !== undefined && this.secureChannel !== undefined
+      if ((wantDirectUpgrade || options.deferredUpgrade) && serverAllowsWebRtc && rtcFactory !== undefined && this.secureChannel !== undefined
         && this.transport?.getStats().mode === 'Relay'
         && features.capabilities.includes(TRANSPORT_UPGRADE_CAPABILITY)) {
         const preferLan = (options.preferredTransports ?? ['lan']).includes('lan')
@@ -943,6 +957,7 @@ export class AndroidRemoteConnection {
   }
 
   private async clearConnection(): Promise<void> {
+    this.initialNetworkDetails = undefined
     this.clearHealthTimer()
     this.muxHandler = undefined
     const mux = this.closeMux

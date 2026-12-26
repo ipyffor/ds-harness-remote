@@ -569,6 +569,30 @@ describe('AcpVirtualHarness', () => {
     ])
   }, 20000)
 
+  it('accepts a workspace upload receipt only in its owning ACP session and only once', async () => {
+    const client = fakeAcp()
+    const target = new AcpVirtualHarness(client, { deviceId: 'host-1', name: 'Host' })
+    const signal = new AbortController().signal
+    try {
+      await target.selectOrCreateWorkspace('/workspace/repo')
+      await target.dispatch('session/create', {
+        args: { request: { workspaceId: acpCwdWorkspaceId('/workspace/repo', 'cursor') } },
+      }, signal)
+      const sessionId = 'cursor:acp_1'
+      await expect(target.assertDesktopUploadSession(sessionId, signal)).resolves.toBe('/workspace/repo')
+      await expect(target.assertDesktopUploadSession('claude:acp_1', signal)).rejects.toThrow()
+      target.registerDesktopUpload(sessionId, 'file-1', { type: 'text', text: './report.pdf' })
+      const send = (id: string) => target.dispatch('session/prompt', {
+        args: { request: { sessionId: id, content: [{ type: 'file', receiptId: 'file-1' }] } },
+      }, signal)
+      expect(await send('cursor:remote-history')).toMatchObject({ ok: false })
+      expect(await send(sessionId)).toMatchObject({ ok: true })
+      expect(await send(sessionId)).toMatchObject({ ok: false })
+      expect(client.prompt).toHaveBeenCalledTimes(1)
+      expect(client.prompt).toHaveBeenCalledWith('acp_1', './report.pdf', signal, [], 'cursor')
+    } finally { await target.close() }
+  })
+
   it('forwards text prompts to Agent ACP', async () => {
     const client = fakeAcp()
     const target = new AcpVirtualHarness(client, { deviceId: 'host-1', name: 'Host' })
@@ -1214,8 +1238,18 @@ describe('AcpVirtualHarness', () => {
         .toMatchObject({ ok: false })
       expect(await target.dispatch('session/projections', { args: { request } }, signal))
         .toMatchObject({ value: { values: { permissions: { currentValue: 'Host settings (not reported)' } } } })
-      const switchResult = await target.dispatch('commands/execute', { args: { agentId: sessionId, line: '/permission danger-full-access', attachments: [] } }, signal)
-      expect(switchResult).toMatchObject({ ok: true, value: { result: { kind: 'success', text: 'preset danger-full-access' } } })
+      const args = { agentId: sessionId, line: '/permission danger-full-access' }
+      expect(await target.dispatch('commands/execute', { args: {
+        ...args, submittedAttachments: [{ type: 'file', receiptId: 'file' }],
+      } }, signal)).toMatchObject({ ok: false })
+      expect(client.selectPermission).toHaveBeenCalledTimes(1)
+      await runScenarios(['submittedAttachments', 'attachments', 'images'].map(field => ({
+        name: field,
+        run: async () => {
+          const switchResult = await target.dispatch('commands/execute', { args: { ...args, [field]: [] } }, signal)
+          expect(switchResult).toMatchObject({ ok: true, value: { result: { kind: 'success', text: 'preset danger-full-access' } } })
+        },
+      })))
       expect(client.selectPermission).toHaveBeenCalledWith('remote-history', 'opencode', 'danger-full-access', signal)
 
       const updated = await target.dispatch('session/projections', { args: { request } }, signal)
