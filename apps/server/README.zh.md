@@ -47,7 +47,17 @@ Content-Type: application/json
 
 `GET /api/v1/auth/me`、登录和注册响应均返回 `canChangePassword`：引导账号为 `false`，其他注册账号为 `true`。引导账号密码只由 `DSH_SERVER_PASSWORD`（或 env 文件中的该变量）管理，修改后重启生效；在线改密固定返回 `403 ACCOUNT_MANAGED_BY_ENV`。
 
-不提供邮件自助找回密码或 HTTP Admin。普通账号忘记密码时，必须先停服，再由运维在本机离线重置：
+不提供邮件自助找回密码或 HTTP Admin。普通账号忘记密码时，推荐在 Server 运行时通过本机 Unix Socket 在线重置，无需停服或重启：
+
+```bash
+cd /opt/ds-harness-remote && docker compose exec server node dist/cli/reset-password.js <account> --online
+# 非交互脚本：密码只从 stdin 首行读取，且必须同时提供 --yes
+printf '%s\n' "$NEW_PASSWORD" | docker compose exec -T server node dist/cli/reset-password.js <account> --online --password-stdin --yes
+```
+
+在线模式仅提供上述内置 CLI 运维命令，不提供网页端重置入口、Web Admin 或任何公网/HTTP 重置路由。控制通道只监听 Unix domain socket：默认位于 Server 进程的临时目录，由解析后的 `DSH_SERVER_DATA_FILE` 派生（路径含其哈希），Socket 权限为 0600，仅运行 Server 的同一系统用户（容器内为 root/node）可连接；也可用 `DSH_SERVER_CONTROL_SOCKET` 指定绝对路径。该通道不监听 TCP、不经 nginx、不写公网。`--online` 不会获取状态文件锁，也不读取或改写状态文件，只连接本机控制通道；Server 未运行或控制通道不可用时会明确报错并非零退出，此时可停服后改用下面的离线模式。重置成功会立即撤销目标普通账号的全部 Web 会话与设备 token（活动设备连接断开），其他账号不受影响；引导账号 `DSH_SERVER_ACCOUNT` 会被拒绝。每次成功或失败尝试都会写入 `online_reset_password` 认证审计（`source` 为 `local-socket`、`clientAddress` 为 `local`，失败使用固定原因），不记录密码、token 或请求体。
+
+若 Server 未运行、控制通道不可用，或部署方选择离线维护，可停服后由运维在本机离线重置：
 
 ```bash
 # 先停止 Server（例如 docker compose stop server），确认没有进程占用状态文件
@@ -59,15 +69,15 @@ printf '%s\n' "$NEW_PASSWORD" | node --env-file=.env dist/cli/reset-password.js 
 
 在 Docker Compose 部署中，停服后可执行 `docker compose run --rm --no-deps server node dist/cli/reset-password.js user@example.com`。`dist/cli/reset-password.js` 由构建生成；源码开发也可使用 `pnpm --filter @ds-harness-remote/server reset-password -- <account>`，但脚本不会自动加载 `.env`，需自行导出环境变量。
 
-CLI 从环境读取 `DSH_SERVER_ACCOUNT`、`DSH_SERVER_DATA_FILE`（默认 `data/state.json`）和可选的 `DSH_SERVER_AUTH_AUDIT_FILE`；不会自动读取 `.env`，按上文使用 `--env-file=.env`。`DSH_SERVER_ACCOUNT` 缺失为用法错误；取得锁并读取状态后，其 `trim + lowercase` 归一化值必须与状态 `configuredAccount` 完全一致，不一致时退出 1，且不创建备份、不修改状态、不写审计。CLI 以状态中的 `configuredAccount` 判定并拒绝重置引导账号。
+离线模式下 CLI 从环境读取 `DSH_SERVER_ACCOUNT`、`DSH_SERVER_DATA_FILE`（默认 `data/state.json`）和可选的 `DSH_SERVER_AUTH_AUDIT_FILE`；不会自动读取 `.env`，按上文使用 `--env-file=.env`。`DSH_SERVER_ACCOUNT` 缺失为用法错误；取得锁并读取状态后，其 `trim + lowercase` 归一化值必须与状态 `configuredAccount` 完全一致，不一致时退出 1，且不创建备份、不修改状态、不写审计。CLI 以状态中的 `configuredAccount` 判定并拒绝重置引导账号。在线模式不要求也无法用 `DSH_SERVER_ACCOUNT` 做本地预检，由运行中的 Server 依据自身引导账号拒绝；控制通道路径由 `DSH_SERVER_DATA_FILE` 或 `DSH_SERVER_CONTROL_SOCKET` 决定。
 
-Server 运行时持有 `<DSH_SERVER_DATA_FILE>.lock`，运行中执行会因锁占用失败。锁将持有者 PID、随机 token 和开始时间写入 0600 完整 JSON 临时文件，再通过硬链接原子发布；临时文件随后清理，释放仅在 token 仍匹配时删除锁。仅锁记录有效且持有 PID 已退出时，才可在取得同样原子发布的 `<DSH_SERVER_DATA_FILE>.lock.reclaim` 守卫并复核原锁后回收死锁；守卫防止并发回收者删除彼此新发布的锁。空内容、格式错误或不可读锁 fail-closed 且不自动删除；持有者已退出或不可读的回收守卫同样 fail-closed。PID 存活判断只在同一 PID namespace 内可靠；Docker 容器与 CLI 可能处于不同 namespace，可能把陈旧锁误判为存活，或把运行中进程误判为已退出，因此不得仅凭 PID 自动回收跨容器遗留锁。重置前必须确认 Server 已停止；确认无进程使用状态文件后，才可人工检查并删除遗留的 `<DSH_SERVER_DATA_FILE>.lock` 或 `<DSH_SERVER_DATA_FILE>.lock.reclaim`，切勿在 Server 可能仍在运行时删除。
+离线模式下 Server 运行时持有 `<DSH_SERVER_DATA_FILE>.lock`，运行中执行会因锁占用失败（在线模式不取得此锁）。锁将持有者 PID、随机 token 和开始时间写入 0600 完整 JSON 临时文件，再通过硬链接原子发布；临时文件随后清理，释放仅在 token 仍匹配时删除锁。仅锁记录有效且持有 PID 已退出时，才可在取得同样原子发布的 `<DSH_SERVER_DATA_FILE>.lock.reclaim` 守卫并复核原锁后回收死锁；守卫防止并发回收者删除彼此新发布的锁。空内容、格式错误或不可读锁 fail-closed 且不自动删除；持有者已退出或不可读的回收守卫同样 fail-closed。PID 存活判断只在同一 PID namespace 内可靠；Docker 容器与 CLI 可能处于不同 namespace，可能把陈旧锁误判为存活，或把运行中进程误判为已退出，因此不得仅凭 PID 自动回收跨容器遗留锁。离线重置前必须确认 Server 已停止；确认无进程使用状态文件后，才可人工检查并删除遗留的 `<DSH_SERVER_DATA_FILE>.lock` 或 `<DSH_SERVER_DATA_FILE>.lock.reclaim`，切勿在 Server 可能仍在运行时删除。
 
-取得锁并校验环境账号后，CLI 创建仅属主可读写的 `<DSH_SERVER_DATA_FILE>.bak.<timestamp>` 备份（不覆盖既有备份），只重置目标普通账号的 verifier 并删除其设备 token，保留其他账号、设备、membership 和 pairings，然后用 0600 临时文件 + rename 原子写回；备份或写盘失败不替换原状态，写入失败会清理临时状态文件，已创建的备份保留。锁在 `finally` 中释放。退出码：0 成功，1 运维失败（锁或守卫不可用/被占用、环境账号与状态不一致、引导账号、状态文件不可读/无效、账号不存在、备份或写盘失败），2 用法或输入错误。成功写回状态后才记录 `cli_reset_password` 审计；审计写入失败仅告警，不回滚已提交重置且仍退出 0。
+离线模式取得锁并校验环境账号后，CLI 创建仅属主可读写的 `<DSH_SERVER_DATA_FILE>.bak.<timestamp>` 备份（不覆盖既有备份），只重置目标普通账号的 verifier 并删除其设备 token，保留其他账号、设备、membership 和 pairings，然后用 0600 临时文件 + rename 原子写回；备份或写盘失败不替换原状态，写入失败会清理临时状态文件，已创建的备份保留。锁在 `finally` 中释放。离线模式退出码：0 成功，1 运维失败（锁或守卫不可用/被占用、环境账号与状态不一致、引导账号、状态文件不可读/无效、账号不存在、备份或写盘失败），2 用法或输入错误。成功写回状态后才记录 `cli_reset_password` 审计；审计写入失败仅告警，不回滚已提交重置且仍退出 0。在线模式退出码：0 成功，1 控制通道不可用或 Server 拒绝/写入失败，2 用法或输入错误；服务端在重置成功或失败后记录 `online_reset_password` 审计，CLI 不另写状态审计。
 
 ### 认证审计
 
-认证审计默认追加到 `<DSH_SERVER_DATA_FILE>` 同目录的 `auth-audit.jsonl`，可用 `DSH_SERVER_AUTH_AUDIT_FILE` 指定其他路径（trim 后为空时使用默认值）。审计目录不存在时以 0700 创建（已有目录权限不变）；审计文件在每次追加前后设为 0600，轮转归档（含既有归档）也设为 0600。追加将超过 10 MiB 时先轮转，最多保留 3 个归档 `auth-audit.jsonl.1`–`.3`。随仓库提供的 Compose 文件已透传 `DSH_SERVER_AUTH_AUDIT_FILE`；Docker 内该路径按容器解析，应使用数据卷内路径（例如 `/data/auth-audit.jsonl`）。记录字段为 `ts`、`event`、`outcome`、`account`、`reason`、`clientAddress`、`source`；事件包括 `register`、`login`、`logout`、`change_password`、`refresh_failed`、`cli_reset_password`。不记录密码、token、Cookie、邀请码或请求体。审计写入失败只记录脱敏告警，不阻断注册、登录、登出、刷新或改密；离线重置在状态写回后审计失败仅告警，密码仍已重置。
+认证审计默认追加到 `<DSH_SERVER_DATA_FILE>` 同目录的 `auth-audit.jsonl`，可用 `DSH_SERVER_AUTH_AUDIT_FILE` 指定其他路径（trim 后为空时使用默认值）。审计目录不存在时以 0700 创建（已有目录权限不变）；审计文件在每次追加前后设为 0600，轮转归档（含既有归档）也设为 0600。追加将超过 10 MiB 时先轮转，最多保留 3 个归档 `auth-audit.jsonl.1`–`.3`。随仓库提供的 Compose 文件已透传 `DSH_SERVER_AUTH_AUDIT_FILE`；Docker 内该路径按容器解析，应使用数据卷内路径（例如 `/data/auth-audit.jsonl`）。记录字段为 `ts`、`event`、`outcome`、`account`、`reason`、`clientAddress`、`source`；事件包括 `register`、`login`、`logout`、`change_password`、`refresh_failed`、`cli_reset_password`、`online_reset_password`。在线重置使用 `source: local-socket`、`clientAddress: local`，成功原因为 `ok`，失败使用固定原因（如 `invalid_account`、`invalid_password`、`unknown_account`、`account_managed_by_env`）。不记录密码、token、Cookie、邀请码或请求体。审计写入失败只记录脱敏告警，不阻断注册、登录、登出、刷新或改密；离线重置在状态写回后审计失败仅告警，密码仍已重置。
 
 ## 刷新响应丢失恢复
 
@@ -173,7 +183,8 @@ node --env-file=.env dist/main.js
 | `DSH_SERVER_PUBLIC_URL` | 浏览器访问地址，默认 `http://localhost:8080` |
 | `DSH_SERVER_HOST` | 监听/端口映射地址，默认 `127.0.0.1`；局域网设为 `0.0.0.0` |
 | `DSH_SERVER_PORT` | 默认 `8080` |
-| `DSH_SERVER_DATA_FILE` | 默认 `data/state.json`，相对启动目录。运行中的 Server 持有 `<DSH_SERVER_DATA_FILE>.lock`，离线重置前须停服。已退出持有者的锁只能在 `.lock.reclaim` 守卫下回收；空/不可读锁与陈旧守卫 fail-closed。跨 Docker 容器 PID namespace 的遗留锁不能仅凭 PID 自动回收，详见上文。 |
+| `DSH_SERVER_DATA_FILE` | 默认 `data/state.json`，相对启动目录。运行中的 Server 持有 `<DSH_SERVER_DATA_FILE>.lock`，离线重置前须停服；在线重置走独立控制 socket，无需停服。已退出持有者的锁只能在 `.lock.reclaim` 守卫下回收；空/不可读锁与陈旧守卫 fail-closed。跨 Docker 容器 PID namespace 的遗留锁不能仅凭 PID 自动回收，详见上文。 |
+| `DSH_SERVER_CONTROL_SOCKET` | 可选，本机在线重置所用 Unix domain socket 路径，须为绝对路径；默认在 Server 进程临时目录下由解析后的 `DSH_SERVER_DATA_FILE` 的哈希派生，权限 0600，仅同系统用户可连接。仅改变控制通道位置，不改变状态文件路径。 |
 | `DSH_SERVER_AUTH_AUDIT_FILE` | 可选，认证审计 JSONL 路径；默认使用与 `DSH_SERVER_DATA_FILE` 同目录的 `auth-audit.jsonl`。新建目录 0700、文件 0600（既有文件与归档会收紧为 0600），追加将超过 10 MiB 时先轮转并最多保留 3 个归档；Compose 已透传该变量；不记录密码、token、Cookie、邀请码或请求体。 |
 | `DSH_SERVER_TRUSTED_PROXY_IPS` | 受信任反向代理 peer IP 列表，逗号分隔；留空（默认）时忽略转发 IP |
 | `DSH_SERVER_P2P_ENABLED` | 独立信令服务，默认 `0`。仅设为 `1` 时开放 `/ws/v1/p2p` |
@@ -232,7 +243,7 @@ DSH_SERVER_TRUSTED_PROXY_IPS=172.18.0.2,2001:db8::2
 ## 功能
 
 - 支持多个相互隔离的 Web 账号及可选邀请码注册，并提供设备注册、凭据刷新、设备发现、Control、WebRTC LAN/P2P/TURN 协调与端到端加密 Relay。
-- 单进程运行；持久化保存 v3 状态。重启后设备凭据保留，Web 需重新登录；修改引导账号密码只会要求该账号的设备重新授权，并清除待处理配对。普通注册账号可在 Web 自助改密；遗忘密码可在停服后通过本地 CLI 重置；认证审计默认写入数据文件旁的 `auth-audit.jsonl`。
+- 单进程运行；持久化保存 v3 状态。重启后设备凭据保留，Web 需重新登录；修改引导账号密码只会要求该账号的设备重新授权，并清除待处理配对。普通注册账号可在 Web 自助改密；遗忘密码可在 Server 运行时通过本机 Unix Socket 在线重置（`reset-password --online`），也可停服后通过本地 CLI 离线重置；认证审计默认写入数据文件旁的 `auth-audit.jsonl`。
 
 验证：`pnpm --filter @ds-harness-remote/server test`。真实跨机与长期连接仍待回归。UI 复用来源见 [web/UPSTREAM.md](web/UPSTREAM.md)。
 
@@ -244,7 +255,7 @@ DSH_SERVER_TRUSTED_PROXY_IPS=172.18.0.2,2001:db8::2
 
 ### 为什么没有 Admin、账号管理和 Remote Web？
 
-自部署 Server 支持多个相互隔离的 Web 账号，以便按账号隔离设备与配对。账号管理（列出、重命名、删除或邮件找回账号）、邀请码签发 API、Admin UI 与 Remote Web 会话 UI 不在范围内。普通账号可登录后自助改密，遗忘密码可由运维停服后用本地 CLI 重置；引导账号密码由 `DSH_SERVER_PASSWORD` 管理。Remote Web 稳定后，未来也可能加入当前 Server；目前没有固定时间表。
+自部署 Server 支持多个相互隔离的 Web 账号，以便按账号隔离设备与配对。账号管理（列出、重命名、删除或邮件找回账号）、邀请码签发 API、Admin UI 与 Remote Web 会话 UI 不在范围内。普通账号可登录后自助改密，遗忘密码可由运维通过本机 Unix Socket 在线重置（`reset-password --online`），也可停服后用本地 CLI 离线重置；这不新增任何公网/HTTP 重置路由或网页管理入口。引导账号密码由 `DSH_SERVER_PASSWORD` 管理。Remote Web 稳定后，未来也可能加入当前 Server；目前没有固定时间表。
 
 ## 发布 Tag 检查
 

@@ -1,7 +1,7 @@
 import { appendFile, chmod, lstat, mkdir, rename, rm } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
-export type AuthAuditEvent = 'register' | 'login' | 'logout' | 'change_password' | 'refresh_failed' | 'cli_reset_password'
+export type AuthAuditEvent = 'register' | 'login' | 'logout' | 'change_password' | 'refresh_failed' | 'cli_reset_password' | 'online_reset_password'
 export type AuthAuditOutcome = 'success' | 'failure'
 
 export interface AuthAuditRecord {

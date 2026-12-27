@@ -11,6 +11,12 @@ import { parseLogLevel } from './logger.js'
 import { parseIceConfig } from './ice.js'
 import { parseMaxUploadBytes, parseRegistrationCode, parseWebrtcFallbackTimeoutMs } from './config.js'
 import { acquireDataFileLock } from './data-file-lock.js'
+import {
+  resolveControlSocketPath,
+  resolveServerDataFile,
+  startControlSocketServer,
+  type ControlSocketServer,
+} from './control-socket.js'
 
 const port = Number(process.env.DSH_SERVER_PORT ?? '8080')
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid DSH_SERVER_PORT.')
@@ -22,7 +28,8 @@ const forceTerminateGraceMs = parseForceTerminateGrace(process.env.DSH_SERVER_FO
 const maxFramesPerSec = parseMaxFramesPerSec(process.env.DSH_SERVER_MAX_FRAMES_PER_SEC)
 const logLevel = parseLogLevel(process.env.DSH_SERVER_LOG_LEVEL)
 
-const dataFile = resolve(process.env.DSH_SERVER_DATA_FILE ?? 'data/state.json')
+const dataFile = resolveServerDataFile(process.env)
+const controlSocketPath = resolveControlSocketPath(dataFile, process.env)
 const authAuditFile = process.env.DSH_SERVER_AUTH_AUDIT_FILE?.trim()
   ? resolve(process.env.DSH_SERVER_AUTH_AUDIT_FILE)
   : join(dirname(dataFile), 'auth-audit.jsonl')
@@ -51,11 +58,42 @@ const app = createRemoteServer({
   authAuditFile,
   attentionWebhookUrl: process.env.DSH_SERVER_ATTENTION_WEBHOOK_URL,
 })
-app.server.listen(port, process.env.DSH_SERVER_HOST ?? '127.0.0.1', () => console.info(`Remote Server listening on port ${port}`))
-app.server.on('error', () => { console.error('Remote Server could not listen. Check address and port.'); dataLock.release(); process.exitCode = 1; app.gateway.close() })
+let controlSocket: ControlSocketServer | undefined
+try {
+  controlSocket = await startControlSocketServer(controlSocketPath, request => app.controlResetPassword(request))
+} catch {
+  console.error('Remote Server could not start the local control socket.')
+  dataLock.release()
+  process.exitCode = 1
+  app.gateway.close()
+}
+if (controlSocket !== undefined) {
+  app.server.listen(port, process.env.DSH_SERVER_HOST ?? '127.0.0.1', () => console.info(`Remote Server listening on port ${port}`))
+  app.server.on('error', () => {
+    console.error('Remote Server could not listen. Check address and port.')
+    process.exitCode = 1
+    app.gateway.close()
+    void controlSocket?.close().catch(() => undefined).finally(() => dataLock.release())
+  })
+}
 let stopping = false
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   if (stopping) return
   stopping = true
-  void app.close().then(() => { process.exitCode = 0 }, () => { process.exitCode = 1 }).finally(() => dataLock.release())
+  void (async () => {
+    let exitCode = 0
+    try {
+      await controlSocket?.close()
+    } catch {
+      exitCode = 1
+    }
+    try {
+      await app.close()
+    } catch {
+      exitCode = 1
+    } finally {
+      dataLock.release()
+    }
+    process.exitCode = exitCode
+  })()
 })

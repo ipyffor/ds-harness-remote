@@ -3,6 +3,12 @@ import { rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AuthAuditLog } from '../auth-audit.js'
+import {
+  requestControlReset,
+  resolveControlSocketPath,
+  resolveServerDataFile,
+  type ControlResponse,
+} from '../control-socket.js'
 import { acquireDataFileLock, dataFileLockPath, type DataFileLock } from '../data-file-lock.js'
 import {
   PASSWORD_MAX_LENGTH,
@@ -29,31 +35,36 @@ export interface ResetPasswordOptions {
 }
 
 const usage = [
-  'Usage: reset-password <account> [--password-stdin] [--yes]',
+  'Usage: reset-password <account> [--online] [--password-stdin] [--yes]',
   '',
-  'Reset a normal account password in the local server state file.',
-  'The server must be stopped. The bootstrap account from the server state cannot be reset.',
+  'Reset the password of a normal registered account.',
+  'Offline mode edits the server state file and requires the server to be stopped.',
+  'Online mode uses the local server control socket without stopping the server.',
+  'The bootstrap account from DSH_SERVER_ACCOUNT cannot be reset.',
   '',
+  '  --online          Reset through the running server\'s local control socket',
   '  --password-stdin  Read the new password from the first stdin line (requires --yes)',
   '  --yes             Confirm a non-interactive reset',
   '  --help            Show this help',
 ].join('\n')
 
-function parseArgs(argv: string[]): { help: boolean; account: string; passwordStdin: boolean; yes: boolean; error?: string } {
+function parseArgs(argv: string[]): { help: boolean; account: string; online: boolean; passwordStdin: boolean; yes: boolean; error?: string } {
   let help = false
+  let online = false
   let passwordStdin = false
   let yes = false
   let account = ''
   for (const arg of argv) {
     if (arg === '--help' || arg === '-h') help = true
+    else if (arg === '--online') online = true
     else if (arg === '--password-stdin') passwordStdin = true
     else if (arg === '--yes') yes = true
-    else if (arg.startsWith('-')) return { help, account, passwordStdin, yes, error: 'Unknown option. Use --help for supported options.' }
-    else if (account !== '') return { help, account, passwordStdin, yes, error: 'Only one account may be specified.' }
+    else if (arg.startsWith('-')) return { help, account, online, passwordStdin, yes, error: 'Unknown option. Use --help for supported options.' }
+    else if (account !== '') return { help, account, online, passwordStdin, yes, error: 'Only one account may be specified.' }
     else account = arg
   }
-  if (!help && account.trim() === '') return { help, account, passwordStdin, yes, error: 'An account is required.' }
-  return { help, account, passwordStdin, yes }
+  if (!help && account.trim() === '') return { help, account, online, passwordStdin, yes, error: 'An account is required.' }
+  return { help, account, online, passwordStdin, yes }
 }
 
 async function defaultAtomicWrite(file: string, contents: string): Promise<void> {
@@ -137,6 +148,62 @@ function auditFilePath(env: NodeJS.ProcessEnv, dataFile: string): string {
   return configured ? resolve(configured) : join(dirname(dataFile), 'auth-audit.jsonl')
 }
 
+async function readNewPassword(passwordStdin: boolean, io: ResetPasswordIO): Promise<{ password: string } | { error: string }> {
+  let password: string
+  try {
+    if (passwordStdin) {
+      password = (await io.readStdinLine()).replace(/\r?\n$/, '')
+    } else {
+      const first = await io.readHidden('New password: ')
+      const second = await io.readHidden('Confirm new password: ')
+      if (first !== second) return { error: 'Passwords do not match.' }
+      password = first
+    }
+  } catch {
+    return { error: 'Password entry was cancelled.' }
+  }
+  if (password.length < PASSWORD_MIN_LENGTH || password.length > PASSWORD_MAX_LENGTH) {
+    return { error: `Password must be ${PASSWORD_MIN_LENGTH}-${PASSWORD_MAX_LENGTH} characters.` }
+  }
+  return { password }
+}
+
+async function resetPasswordOnline(
+  account: string,
+  passwordStdin: boolean,
+  io: ResetPasswordIO,
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  const dataFile = resolveServerDataFile(env)
+  let socketPath: string
+  try {
+    socketPath = resolveControlSocketPath(dataFile, env)
+  } catch {
+    io.stderr('DSH_SERVER_CONTROL_SOCKET must be an absolute path.')
+    return 2
+  }
+  const password = await readNewPassword(passwordStdin, io)
+  if ('error' in password) {
+    io.stderr(password.error)
+    return 2
+  }
+  let response: ControlResponse
+  try {
+    response = await requestControlReset(socketPath, { account, newPassword: password.password })
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    const suffix = typeof code === 'string' && code !== '' ? ` (${code})` : ''
+    io.stderr(`The server is not running or the local control socket is unavailable${suffix}. Stop the server and use offline mode if needed.`)
+    return 1
+  }
+  if (!response.ok) {
+    io.stderr(response.message)
+    return 1
+  }
+  io.stdout(`Password reset for ${account}. Revoked device tokens: ${response.revokedDeviceIds.length}`)
+  return 0
+}
+
 export async function runResetPassword(argv: string[], options: ResetPasswordOptions = {}): Promise<number> {
   const io = options.io ?? defaultIO()
   const env = options.env ?? process.env
@@ -160,6 +227,14 @@ export async function runResetPassword(argv: string[], options: ResetPasswordOpt
   if (!parsed.passwordStdin && !io.stdinIsTTY) {
     io.stderr('A TTY is required for the hidden prompt; use --password-stdin --yes in scripts.')
     return 2
+  }
+  if (parsed.online) {
+    const onlineAccount = normalizeAccount(parsed.account)
+    if (onlineAccount === '') {
+      io.stderr('An account is required.')
+      return 2
+    }
+    return await resetPasswordOnline(onlineAccount, parsed.passwordStdin, io, env)
   }
   const bootstrapRaw = env.DSH_SERVER_ACCOUNT?.trim() ?? ''
   if (bootstrapRaw === '') {
@@ -227,25 +302,9 @@ async function resetPasswordLocked(
   }
   const accountKey = matchingKeys[0]!
 
-  let password: string
-  try {
-    if (passwordStdin) {
-      password = (await io.readStdinLine()).replace(/\r?\n$/, '')
-    } else {
-      const first = await io.readHidden('New password: ')
-      const second = await io.readHidden('Confirm new password: ')
-      if (first !== second) {
-        io.stderr('Passwords do not match.')
-        return 2
-      }
-      password = first
-    }
-  } catch {
-    io.stderr('Password entry was cancelled.')
-    return 2
-  }
-  if (password.length < PASSWORD_MIN_LENGTH || password.length > PASSWORD_MAX_LENGTH) {
-    io.stderr(`Password must be ${PASSWORD_MIN_LENGTH}-${PASSWORD_MAX_LENGTH} characters.`)
+  const password = await readNewPassword(passwordStdin, io)
+  if ('error' in password) {
+    io.stderr(password.error)
     return 2
   }
 
@@ -258,7 +317,7 @@ async function resetPasswordLocked(
     io.stderr('Could not create a password reset backup; the state file was not modified.')
     return 1
   }
-  const accounts = { ...state.accounts, [accountKey]: createPasswordRecord(password) }
+  const accounts = { ...state.accounts, [accountKey]: createPasswordRecord(password.password) }
   const tokens = { ...state.tokens }
   for (const [tokenKey, token] of Object.entries(state.tokens)) {
     const device = state.devices[token.deviceId]

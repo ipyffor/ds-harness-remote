@@ -454,29 +454,47 @@ export class Store {
       const verification = this.verifyPasswordDetailed(key, currentPassword)
       if (!verification.ok) throw new ApiError('CURRENT_PASSWORD_INVALID', 400, verification.reason)
       if (newPassword === currentPassword) throw new ApiError('PASSWORD_UNCHANGED', 400)
-      const accounts = { ...this.state.accounts, [key]: createPasswordRecord(newPassword) }
-      const tokens: Record<string, SavedToken> = {}
-      const revokedDeviceIds = new Set<string>()
-      for (const [tokenKey, token] of Object.entries(this.state.tokens)) {
-        const device = this.getRaw(token.deviceId)
-        if (device?.ownerAccount && normalizeAccount(device.ownerAccount) === key) {
-          revokedDeviceIds.add(token.deviceId)
-          continue
-        }
-        tokens[tokenKey] = token
-      }
-      await this.save({ accounts, tokens })
-      this.state.accounts = accounts
-      this.state.tokens = tokens
-      for (const deviceId of revokedDeviceIds) {
-        try {
-          this.onInvalidate(deviceId)
-        } catch {
-          // Persistence already succeeded; keep trying the remaining devices.
-        }
-      }
-      return { revokedDeviceIds: [...revokedDeviceIds] }
+      return await this.replaceAccountPassword(key, newPassword)
     })
+  }
+  /**
+   * Operator-initiated reset for a normal account. The bootstrap account is
+   * always refused here; callers must treat this as a privileged local action.
+   */
+  async resetPassword(account: string, newPassword: string): Promise<{ revokedDeviceIds: string[] }> {
+    return this.enqueue(async () => {
+      const key = normalizeAccount(account)
+      if (key === this.account) throw new ApiError('ACCOUNT_MANAGED_BY_ENV', 403)
+      if (typeof newPassword !== 'string' || newPassword.length < PASSWORD_MIN_LENGTH || newPassword.length > PASSWORD_MAX_LENGTH) {
+        throw new ApiError('INVALID_MESSAGE', 400)
+      }
+      if (!this.hasAccount(key)) throw new ApiError('ACCOUNT_NOT_FOUND', 404, 'unknown_account')
+      return await this.replaceAccountPassword(key, newPassword)
+    })
+  }
+  private async replaceAccountPassword(key: string, newPassword: string): Promise<{ revokedDeviceIds: string[] }> {
+    const accounts = { ...this.state.accounts, [key]: createPasswordRecord(newPassword) }
+    const tokens: Record<string, SavedToken> = {}
+    const revokedDeviceIds = new Set<string>()
+    for (const [tokenKey, token] of Object.entries(this.state.tokens)) {
+      const device = this.getRaw(token.deviceId)
+      if (device?.ownerAccount && normalizeAccount(device.ownerAccount) === key) {
+        revokedDeviceIds.add(token.deviceId)
+        continue
+      }
+      tokens[tokenKey] = token
+    }
+    await this.save({ accounts, tokens })
+    this.state.accounts = accounts
+    this.state.tokens = tokens
+    for (const deviceId of revokedDeviceIds) {
+      try {
+        this.onInvalidate(deviceId)
+      } catch {
+        // Persistence already succeeded; keep trying the remaining devices.
+      }
+    }
+    return { revokedDeviceIds: [...revokedDeviceIds] }
   }
   async createAccount(account: string, password: string): Promise<void> {
     return this.enqueue(async () => {

@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { z } from 'zod'
 import { MAX_DEVICE_NAME_LENGTH, deviceRegistrationRequestSchema, deviceRefreshRequestSchema, parseWireJson, registerOwnedRoleRequestSchema } from '@ds-harness-remote/protocol'
-import { ApiError, Store, equal, hash, normalizeAccount, redactPersistError, secret } from './store.js'
+import { ApiError, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, Store, equal, hash, normalizeAccount, redactPersistError, secret } from './store.js'
+import type { ControlResponse } from './control-socket.js'
 import { Gateway } from './gateway.js'
 import {
   PAIRING_PROTOCOL,
@@ -126,6 +127,9 @@ const changePasswordSchema = z.object({
   currentPassword: z.string().min(1).max(1024),
   newPassword: z.string().min(12).max(1024),
 }).strict()
+class ControlRequestError extends Error {
+  constructor(readonly code: string, readonly auditReason: string, message: string) { super(message) }
+}
 const publicDir = fileURLToPath(new URL('../dist/public/', import.meta.url))
 function readAssets(): Map<string, Buffer> {
   if (!existsSync(publicDir)) return new Map()
@@ -321,6 +325,90 @@ export function createRemoteServer(config: Config) {
     if (error instanceof ApiError) return error.auditReason ?? error.code.toLowerCase()
     if (error instanceof z.ZodError) return 'invalid_request'
     return 'internal_error'
+  }
+  async function auditLocalReset(outcome: AuthAuditOutcome, account: string, reason: string): Promise<void> {
+    try {
+      await authAudit.append({
+        event: 'online_reset_password',
+        outcome,
+        account,
+        reason,
+        clientAddress: 'local',
+        source: 'local-socket',
+      })
+    } catch (error) {
+      logger.warn('auth_audit_failed', { event: 'online_reset_password', outcome, ...redactPersistError(error) })
+    }
+  }
+  /**
+   * Reset a normal account through the local operator channel. The password
+   * reset is committed first; clearing in-memory Web sessions is best-effort
+   * cleanup that must not turn a committed reset into a failure.
+   */
+  async function resetPasswordOnline(account: string, newPassword: string): Promise<{ revokedDeviceIds: string[] }> {
+    const key = normalizeAccount(account)
+    const { revokedDeviceIds } = await store.resetPassword(key, newPassword)
+    for (const [sessionKey, session] of [...sessions]) {
+      if (normalizeAccount(session.account) !== key) continue
+      try {
+        sessions.delete(sessionKey)
+      } catch {
+        // Continue clearing the remaining sessions.
+      }
+    }
+    await auditLocalReset('success', key, 'ok')
+    return { revokedDeviceIds }
+  }
+  async function controlResetPassword(request: unknown): Promise<ControlResponse> {
+    let account = ''
+    try {
+      if (request === null || typeof request !== 'object' || Array.isArray(request)) {
+        throw new ControlRequestError('INVALID_REQUEST', 'invalid_request', 'Invalid reset request.')
+      }
+      const record = request as Record<string, unknown>
+      if (Object.keys(record).length !== 2 || !Object.hasOwn(record, 'account') || !Object.hasOwn(record, 'newPassword')) {
+        throw new ControlRequestError('INVALID_REQUEST', 'invalid_request', 'Invalid reset request.')
+      }
+      const rawAccount = record.account
+      if (typeof rawAccount !== 'string') {
+        throw new ControlRequestError('INVALID_ACCOUNT', 'invalid_account', 'A valid account is required.')
+      }
+      account = normalizeAccount(rawAccount).slice(0, 320)
+      if (account === '' || rawAccount.trim().length > 320) {
+        throw new ControlRequestError('INVALID_ACCOUNT', 'invalid_account', 'A valid account is required.')
+      }
+      const rawPassword = record.newPassword
+      if (typeof rawPassword !== 'string' || rawPassword.length < PASSWORD_MIN_LENGTH || rawPassword.length > PASSWORD_MAX_LENGTH) {
+        throw new ControlRequestError('INVALID_PASSWORD', 'invalid_password', `Password must be ${PASSWORD_MIN_LENGTH}-${PASSWORD_MAX_LENGTH} characters.`)
+      }
+      const result = await resetPasswordOnline(account, rawPassword)
+      return { ok: true, revokedDeviceIds: result.revokedDeviceIds }
+    } catch (error) {
+      if (error instanceof ControlRequestError) {
+        await auditLocalReset('failure', account, error.auditReason)
+        return { ok: false, code: error.code, message: error.message }
+      }
+      if (error instanceof ApiError) {
+        const reason = error.code === 'ACCOUNT_MANAGED_BY_ENV'
+          ? 'account_managed_by_env'
+          : error.code === 'ACCOUNT_NOT_FOUND'
+            ? 'unknown_account'
+            : error.code === 'INVALID_MESSAGE'
+              ? 'invalid_password'
+              : error.code.toLowerCase()
+        await auditLocalReset('failure', account, reason)
+        const message = error.code === 'ACCOUNT_MANAGED_BY_ENV'
+          ? 'The bootstrap account is managed by DSH_SERVER_PASSWORD and cannot be reset.'
+          : error.code === 'ACCOUNT_NOT_FOUND'
+            ? 'Account not found.'
+            : error.code === 'INVALID_MESSAGE'
+              ? `Password must be ${PASSWORD_MIN_LENGTH}-${PASSWORD_MAX_LENGTH} characters.`
+              : 'Password reset failed.'
+        return { ok: false, code: error.code, message }
+      }
+      await auditLocalReset('failure', account, 'internal_error')
+      return { ok: false, code: 'INTERNAL_ERROR', message: 'Password reset failed.' }
+    }
   }
   const attentionWebhook = attentionWebhookUrl
     ? new AttentionWebhookDispatcher(attentionWebhookUrl, {
@@ -715,7 +803,7 @@ export function createRemoteServer(config: Config) {
     throw new ApiError('METHOD_NOT_FOUND', 404)
   }
   return {
-    server, store, gateway, logger,
+    server, store, gateway, logger, resetPasswordOnline, controlResetPassword,
     close: async () => {
       attentionWebhook?.close()
       gateway.close()
