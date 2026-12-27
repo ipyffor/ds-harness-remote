@@ -26,6 +26,7 @@
 - **Server 盲转发**：`apps/server` 零解密盲转发，refresh 丢响应恢复不落明文 bearer、拒祖先且不撤现凭据。
 - **禁重放与脱敏**：`AdaptiveTransport` 仅重试精确 `4001 / CONNECTION_FAILED` 并重握 Noise；Client GET 遇 `401` 至多刷新一次，严禁重放 mutation、Prompt、审批或终端输入；`/compact` 遇 `unconfirmed` 与 `remote_download_file` 遇 `unknown` 禁重提。Token、私钥、配对码、二维码、Prompt、源码、隐私路径与工具/终端输出禁写日志。
 - **身份隔离与锁**：凭据按 Server origin 与 Host/Client 角色隔离，迁移禁静默覆盖或另建身份；V2 硬链接刷新锁不按时间抢锁（升/降级前停全部 Harness）；`4003` 停抢占。DSH-Go 扫码配对新建的 Host 仅限 `inbound-only`，禁止在该 Host 安装实例中创建 Client 身份。
+- **Server 本机运维重置**：普通注册账号的在线密码重置仅经本机 Unix Socket 运维命令（`reset-password --online`）提供，不新增公网 HTTP 重置路由或 Web Admin；重置须校验目标为普通账号（拒绝引导账号）、撤销目标账号全部 Web 会话与设备令牌，并使用固定审计事件记录（不含密码）。
 - **监听与自身保护**：Plugin 禁公网监听，仅受限 loopback / RFC1918 / 同链路 IPv6 临时监听，凭一次性票据并随父连接回收；出站预览禁公网、CONNECT 与通用 TCP 转发。Host 控制路由限 loopback `/ds-harness-remote`；远程通道严禁修改、停用、卸载或更新 Remote 自身及所属 bundle，启动禁误禁他人 `dsh-remote`。
 - **数据面与受限写入**：Harness 仅用官方 `TypertGateway`（禁重开 ApiProxy），`harness.transport.describe` 仅认 `gateway/arguments-invalid`；审批限单次允许/拒绝（禁 `allow_session` / `allow-always`）。禁通用 fs 写与远程桌面 RPC（仅登记的七类受限写入）。CodeX/ACP 保持独立数据面与纯内存投影，禁写 DSH `SessionStore`/Workspace/Harness 日志，禁猜 adapter 或降级；共享终端受 `terminal.enabled` 控制并绑设备归属与单连接输入权。
 
